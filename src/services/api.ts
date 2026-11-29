@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { parseBrNumber } from '../utils/numberFormat';
 
 export const api = {
   // Categories
@@ -194,11 +195,14 @@ export const api = {
 
         const validIngredients = ingredients.filter((ing: any) => ing.ingredient_id && !isNaN(ing.ingredient_id));
         if (validIngredients.length > 0) {
-          const ingData = validIngredients.map((ing: any) => ({
-            product_id: productId,
-            ingredient_id: ing.ingredient_id,
-            quantity: parseFloat(ing.quantity) || 1
-          }));
+          const ingData = validIngredients.map((ing: any) => {
+            const parsedQty = parseBrNumber(ing.quantity);
+            return {
+              product_id: productId,
+              ingredient_id: ing.ingredient_id,
+              quantity: parsedQty > 0 ? parsedQty : 1
+            };
+          });
           const { error: insError } = await supabase.from('product_ingredients').insert(ingData);
           if (insError) throw insError;
         }
@@ -225,13 +229,16 @@ export const api = {
           if (!groupError && group && mg.product_modifier_items) {
             const itemsToInsert = mg.product_modifier_items
               .filter((i: any) => i.linked_product_id)
-              .map((i: any) => ({
-                group_id: group.id,
-                linked_product_id: i.linked_product_id,
-                is_fixed_price: i.is_fixed_price || false,
-                extra_price: parseFloat(i.extra_price) || 0,
-                quantity: parseFloat(i.quantity) || 1
-              }));
+              .map((i: any) => {
+                const parsedQty = parseBrNumber(i.quantity);
+                return {
+                  group_id: group.id,
+                  linked_product_id: i.linked_product_id,
+                  is_fixed_price: i.is_fixed_price || false,
+                  extra_price: parseBrNumber(i.extra_price),
+                  quantity: parsedQty > 0 ? parsedQty : 1
+                };
+              });
             
             if (itemsToInsert.length > 0) {
               await supabase.from('product_modifier_items').insert(itemsToInsert);
@@ -275,11 +282,14 @@ export const api = {
       if (product.type === 'composition' && ingredients) {
         const validIngredients = ingredients.filter((ing: any) => ing.ingredient_id && !isNaN(ing.ingredient_id));
         if (validIngredients.length > 0) {
-          const ingData = validIngredients.map((ing: any) => ({
-            product_id: productId,
-            ingredient_id: ing.ingredient_id,
-            quantity: parseFloat(ing.quantity) || 1
-          }));
+          const ingData = validIngredients.map((ing: any) => {
+            const parsedQty = parseBrNumber(ing.quantity);
+            return {
+              product_id: productId,
+              ingredient_id: ing.ingredient_id,
+              quantity: parsedQty > 0 ? parsedQty : 1
+            };
+          });
           const { error: insError } = await supabase.from('product_ingredients').insert(ingData);
           if (insError) throw insError;
         }
@@ -303,13 +313,16 @@ export const api = {
           if (!groupError && group && mg.product_modifier_items) {
             const itemsToInsert = mg.product_modifier_items
               .filter((i: any) => i.linked_product_id)
-              .map((i: any) => ({
-                group_id: group.id,
-                linked_product_id: i.linked_product_id,
-                is_fixed_price: i.is_fixed_price || false,
-                extra_price: parseFloat(i.extra_price) || 0,
-                quantity: parseFloat(i.quantity) || 1
-              }));
+              .map((i: any) => {
+                const parsedQty = parseBrNumber(i.quantity);
+                return {
+                  group_id: group.id,
+                  linked_product_id: i.linked_product_id,
+                  is_fixed_price: i.is_fixed_price || false,
+                  extra_price: parseBrNumber(i.extra_price),
+                  quantity: parsedQty > 0 ? parsedQty : 1
+                };
+              });
             
             if (itemsToInsert.length > 0) {
               await supabase.from('product_modifier_items').insert(itemsToInsert);
@@ -845,13 +858,15 @@ export const api = {
     if (order?.status === 'paid') return { success: true };
 
     const employee_id = localStorage.getItem('pos_employee_id');
-    const { error: txError } = await supabase.from('transactions').insert({
-      order_id: orderId,
-      amount,
-      method,
-      employee_id: employee_id || null
-    });
-    if (txError) throw txError;
+    if (amount > 0) {
+      const { error: txError } = await supabase.from('transactions').insert({
+        order_id: orderId,
+        amount,
+        method,
+        employee_id: employee_id || null
+      });
+      if (txError) throw txError;
+    }
 
     const attendant_name = localStorage.getItem('pos_employee_name');
     const { error: updError } = await supabase.from('orders').update({
@@ -895,6 +910,7 @@ export const api = {
 
     const employee_id = localStorage.getItem('pos_employee_id');
     for (const entry of entries) {
+      if (entry.amount <= 0) continue;
       const { error } = await supabase.from('transactions').insert({
         order_id: orderId,
         amount: entry.amount,

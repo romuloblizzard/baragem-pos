@@ -8,6 +8,7 @@ import {
   AlertTriangle, ArrowLeft, ShieldAlert, Eye
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import { parseBrNumber } from '../utils/numberFormat';
 
 const formatCategoryName = (name: string) => {
   if (!name) return '';
@@ -31,26 +32,31 @@ const getProductVolume = (p: any): number => {
   return 1;
 };
 
-// Helper inteligente para classificar o insumo: líquido, sólido/peso, unitário ou gelo (híbrido)
-const getProductMeasurementType = (p: any): 'liquid' | 'solid' | 'unit' | 'ice' => {
+// Helper inteligente para classificar o insumo: líquido, sólido/peso, unitário, pacote de unidades ou gelo (híbrido)
+const getProductMeasurementType = (p: any): 'liquid' | 'solid' | 'unit' | 'package_unit' | 'ice' => {
   if (!p) return 'unit';
   const name = (p.name || '').toLowerCase();
   const u = (p.unit || '').toLowerCase();
   const fmt = (p.purchase_unit || '').toLowerCase();
   const vol = p.bottle_volume_ml || p.unit_conversion_factor || 0;
   
-  // Se for unidade estrita e não tiver volume de fracionamento (ou volume <= 1), é unitário
-  // Ex: Energético em lata, cerveja em lata, água, refrigerante em lata, gelo de coco individual
-  if (u === 'un' && (fmt === 'unidade' || fmt === 'lata' || !fmt) && vol <= 1) {
-    return 'unit';
-  }
-
   // 🧊 Gelo fracionado de água / saco / cubo / britado (insumo híbrido peso x volume)
   if (
     /gelo\s+(?:de\s+)?(?:água|agua|cubo|cubos|britado|moído|moido|filtrada|filtrado)/i.test(name) ||
     (name.includes('gelo') && !name.includes('coco') && !name.includes('sabor') && (u === 'g' || u === 'kg' || fmt.includes('pacote') || fmt.includes('saco')) && vol > 1)
   ) {
     return 'ice';
+  }
+
+  // 📦 Pacote / Caixa / Fardo de Unidades fracionadas (ex: Caixa de Alumínio c/ 50 folhas, Fardo c/ 12 latas, Pacote c/ 100 copos)
+  if (u === 'un' && vol > 1) {
+    return 'package_unit';
+  }
+
+  // Se for unidade estrita e não tiver volume de fracionamento (ou volume <= 1), é unitário
+  // Ex: Energético em lata, cerveja em lata, água, refrigerante em lata, gelo de coco individual
+  if (u === 'un' && (fmt === 'unidade' || fmt === 'lata' || !fmt) && vol <= 1) {
+    return 'unit';
   }
 
   // 🍗 Sólidos / Peso fracionados (Frango, Calabresa, Batata, Queijo)
@@ -71,7 +77,14 @@ const getProductMeasurementType = (p: any): 'liquid' | 'solid' | 'unit' | 'ice' 
 // Helper inteligente para amarrar apenas as unidades coerentes e permitidas
 const getCompatibleUnits = (p: any): Array<{ value: string; label: string }> => {
   const type = getProductMeasurementType(p);
-  const fmt = p?.purchase_unit || (type === 'liquid' ? 'Garrafa' : (type === 'solid' || type === 'ice') ? 'Pacote' : 'Unidade');
+  const fmt = p?.purchase_unit || (type === 'liquid' ? 'Garrafa' : (type === 'solid' || type === 'ice' || type === 'package_unit') ? 'Pacote' : 'Unidade');
+  if (type === 'package_unit') {
+    const vol = p?.bottle_volume_ml || p?.unit_conversion_factor || 1;
+    return [
+      { value: 'un', label: 'Unidade(s) avulsa(s)' },
+      { value: 'pkg', label: `${fmt} inteiro(s) (${vol} un)` }
+    ];
+  }
   if (type === 'ice') {
     return [
       { value: 'ml', label: 'ml' },
@@ -541,9 +554,11 @@ function Dashboard({ stats, period, setPeriod }: { stats: any, period: 'daily' |
         const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
         const proportion = subtotal > 0 ? orderSubtotal / subtotal : 0;
         const orderFees = (serviceValue + coverFee) * proportion;
-        const orderTotalToPay = orderSubtotal + orderFees;
+        const orderTotal = orderSubtotal + orderFees;
+        const orderAlreadyPaid = (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+        const orderRemainingToPay = Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
 
-        await api.payOrder(order.id, orderTotalToPay, method);
+        await api.payOrder(order.id, orderRemainingToPay, method);
       }
       alert(`${ordersToClose.length} pedido(s) fechado(s) com sucesso!`);
       setIsPaymentModalOpen(false);
@@ -3231,7 +3246,7 @@ function Products() {
   const [editingPrice, setEditingPrice] = useState<{ id: number; field: string; value: string } | null>(null);
 
   const saveInlineSizeAndUnit = async (product: any, rawSize: string | number, selectedUnit: string) => {
-    const num = parseFloat(rawSize as string) || 0;
+    const num = parseBrNumber(rawSize);
     let convertedVol = num;
     let baseUnit = 'un';
 
@@ -3266,7 +3281,7 @@ function Products() {
     setEditingPrice(null);
     let value: string | number | null = rawValue;
     if (field === 'price' || field === 'cost_price' || field === 'stock' || field === 'bottle_volume_ml') {
-        value = parseFloat(rawValue as string) || 0;
+        value = parseBrNumber(rawValue);
     }
     if (field === 'category_id' || field === 'parent_id') {
         value = rawValue ? parseInt(rawValue as string) : null;
@@ -3462,6 +3477,14 @@ function Products() {
               displayQty = rawQty;
               unit = 'un';
             }
+          } else if (type === 'package_unit') {
+            if (rawQty > 0 && rawQty < 1 && vol > 1) {
+              displayQty = Math.round(rawQty * vol);
+              unit = item.unit || 'un';
+            } else {
+              displayQty = rawQty;
+              unit = item.unit === 'pkg' ? 'pkg' : 'un';
+            }
           } else if (type === 'solid') {
             if (rawQty > 0 && rawQty < 1 && vol > 1) {
               displayQty = Math.round(rawQty * vol);
@@ -3483,7 +3506,7 @@ function Products() {
       }));
       setModifierGroups(formattedModGroups);
 
-      // Converte ingredientes para unidades amigáveis respeitando Garrafa (un) vs frações (ml/g)
+      // Converte ingredientes para unidades amigáveis respeitando Garrafa (un) vs frações (ml/g/unidades avulsas)
       const formattedIngredients = (editingProduct.ingredients || []).map((ing: any) => {
         const linked = products.find(p => p.id === ing.ingredient_id);
         const type = getProductMeasurementType(linked);
@@ -3505,6 +3528,15 @@ function Products() {
             // Garrafas / unidades inteiras (ex: 1, 2 garrafas)
             displayQty = rawQty;
             unit = 'un';
+          }
+        } else if (type === 'package_unit') {
+          if (rawQty > 0 && rawQty < 1 && vol > 1) {
+            // Fração salva (ex: 0.02 = 1 folha de pacote de 50 un)
+            displayQty = Math.round(rawQty * vol);
+            unit = ing.unit || 'un';
+          } else {
+            displayQty = rawQty;
+            unit = ing.unit === 'pkg' ? 'pkg' : 'un';
           }
         } else if (type === 'solid') {
           if (rawQty > 0 && rawQty < 1 && vol > 1) {
@@ -3626,17 +3658,17 @@ function Products() {
     }
 
     if (productType === 'simple') {
-      data.price = parseFloat(formData.get('price') as string);
-      data.cost_price = parseFloat(formData.get('cost_price') as string);
+      data.price = parseBrNumber(formData.get('price'));
+      data.cost_price = parseBrNumber(formData.get('cost_price'));
     } else if (productType === 'composition') {
-      data.price = parseFloat(formData.get('price') as string);
+      data.price = parseBrNumber(formData.get('price'));
       
       // Calcula o custo real consolidado: Ingredientes base + Passos do Combo (cotas)
       let baseCost = 0;
       ingredients.forEach((ing: any) => {
         const linked = products.find(p => p.id === ing.ingredient_id);
         const vol = getProductVolume(linked);
-        const qty = parseFloat(ing.quantity) || 0;
+        const qty = parseBrNumber(ing.quantity);
         const compUnits = getCompatibleUnits(linked);
         const unit = ing.unit || compUnits[0]?.value || 'un';
         let frac = qty;
@@ -3644,6 +3676,7 @@ function Products() {
         else if (unit === 'L') frac = (qty * 1000) / (vol > 1 ? vol : 1000);
         else if (unit === 'g' && vol > 1) frac = qty / vol;
         else if (unit === 'kg') frac = (qty * 1000) / (vol > 1 ? vol : 1000);
+        else if (unit === 'un' && vol > 1) frac = qty / vol;
         baseCost += frac * (linked?.cost_price || 0);
       });
 
@@ -3654,7 +3687,7 @@ function Products() {
         if (items.length > 0) {
           const itemCosts = items.map((i: any) => {
             const linked = products.find(p => p.id === i.linked_product_id);
-            const qty = parseFloat(i.quantity) || 1;
+            const qty = parseBrNumber(i.quantity) > 0 ? parseBrNumber(i.quantity) : 1;
             return (linked?.cost_price || 0) * qty;
           }).filter((c: number) => c > 0);
 
@@ -3667,20 +3700,20 @@ function Products() {
       });
 
       const totalCalculated = parseFloat((baseCost + modCost).toFixed(2));
-      const manualCost = parseFloat(formData.get('cost_price') as string);
-      data.cost_price = totalCalculated > 0 ? totalCalculated : (!isNaN(manualCost) ? manualCost : 0);
+      const manualCost = parseBrNumber(formData.get('cost_price'));
+      data.cost_price = totalCalculated > 0 ? totalCalculated : manualCost;
     } else {
       data.price = 0; // Default price for variable parent
       data.cost_price = 0;
     }
 
     if (productType === 'simple') {
-      const parsedStock = parseFloat(formData.get('stock') as string);
-      data.stock = isNaN(parsedStock) ? 0 : parsedStock;
+      const parsedStock = parseBrNumber(formData.get('stock'));
+      data.stock = parsedStock;
       data.purchase_unit = packageFormat || 'Garrafa';
 
       // Cálculo inteligente à prova de erros
-      const num = parseFloat(packageSize) || 0;
+      const num = parseBrNumber(packageSize);
       let convertedVol = num;
       let baseUnit = 'un';
       if (packageUnit === 'L') {
@@ -3717,7 +3750,7 @@ function Products() {
         const vol = getProductVolume(linked);
         const compUnits = getCompatibleUnits(linked);
         const unit = ing.unit || compUnits[0]?.value || 'un';
-        const qty = parseFloat(ing.quantity) || 0;
+        const qty = parseBrNumber(ing.quantity);
         let savedQty = qty;
 
         if (unit === 'ml' && vol > 1) {
@@ -3728,6 +3761,8 @@ function Products() {
           savedQty = qty / vol;
         } else if (unit === 'kg') {
           savedQty = (qty * 1000) / (vol > 1 ? vol : 1000);
+        } else if (unit === 'un' && vol > 1) {
+          savedQty = qty / vol;
         } else {
           savedQty = qty;
         }
@@ -3753,7 +3788,7 @@ function Products() {
         const vol = getProductVolume(linked);
         const compUnits = getCompatibleUnits(linked);
         const unit = item.unit || compUnits[0]?.value || 'un';
-        const qty = parseFloat(item.quantity) || 0;
+        const qty = parseBrNumber(item.quantity);
         let savedQty = qty;
 
         if (unit === 'ml' && vol > 1) {
@@ -3764,6 +3799,8 @@ function Products() {
           savedQty = qty / vol;
         } else if (unit === 'kg') {
           savedQty = (qty * 1000) / (vol > 1 ? vol : 1000);
+        } else if (unit === 'un' && vol > 1) {
+          savedQty = qty / vol;
         } else {
           savedQty = qty;
         }
@@ -4193,11 +4230,11 @@ function Products() {
                     <td className="px-2 py-2 w-20 text-center">
                       <input 
                         key={`${product.id}-qtd-${product.stock}`}
-                        type="number" 
-                        step="0.001"
+                        type="text" 
+                        inputMode="decimal"
                         defaultValue={product.stock !== undefined && product.stock !== null ? product.stock : ''} 
                         onBlur={async e => {
-                          const val = parseFloat(e.target.value) || 0;
+                          const val = parseBrNumber(e.target.value);
                           await saveInlinePrice(product, 'stock', val);
                         }}
                         onKeyDown={e => {
@@ -4233,8 +4270,8 @@ function Products() {
                       <input 
                         key={`${product.id}-size-${displayVal}`}
                         data-size-id={product.id}
-                        type="number" 
-                        step="0.001"
+                        type="text" 
+                        inputMode="decimal"
                         defaultValue={displayVal} 
                         onBlur={e => {
                           const sel = (document.getElementById(`unit-sel-${product.id}`) as HTMLSelectElement)?.value || displayUnit;
@@ -4276,8 +4313,8 @@ function Products() {
                       <div className="relative">
                         <span className="absolute left-2 top-1.5 text-[10px] text-slate-500">R$</span>
                         <input 
-                          type="number" 
-                          step="0.01" 
+                          type="text" 
+                          inputMode="decimal"
                           defaultValue={cost > 0 ? cost.toFixed(2) : ''} 
                           onBlur={e => saveInlinePrice(product, 'cost_price', e.target.value)} 
                           placeholder="0.00"
@@ -4291,8 +4328,8 @@ function Products() {
                       <div className="relative">
                         <span className="absolute left-2 top-1.5 text-[10px] text-slate-500">R$</span>
                         <input 
-                          type="number" 
-                          step="0.01" 
+                          type="text" 
+                          inputMode="decimal"
                           defaultValue={price > 0 ? price.toFixed(2) : ''} 
                           onBlur={e => saveInlinePrice(product, 'price', e.target.value)} 
                           placeholder="0.00"
@@ -4679,7 +4716,7 @@ function Products() {
                 <div className="grid grid-cols-2 gap-4">
                   <div>
                     <label className="block text-sm font-medium text-slate-400 mb-1">Preço Venda (R$)</label>
-                    <input name="price" type="number" step="0.01" defaultValue={editingProduct?.price} required onInput={e => { const el = e.target as HTMLInputElement; const p = el.value.split('.'); if (p[1]?.length > 2) el.value = parseFloat(el.value).toFixed(2); }} className="w-full bg-slate-800 border border-slate-700 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 outline-none" />
+                    <input name="price" type="text" inputMode="decimal" defaultValue={editingProduct?.price} required className="w-full bg-slate-800 border border-slate-700 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 outline-none" />
                   </div>
                   <div>
                     <div className="flex justify-between items-center mb-1">
@@ -4690,15 +4727,15 @@ function Products() {
                     </div>
                     <input 
                       name="cost_price" 
-                      type="number" 
-                      step="0.01" 
+                      type="text" 
+                      inputMode="decimal" 
                       value={(() => {
                         if (productType !== 'composition') return undefined;
                         let base = 0;
                         ingredients.forEach((ing: any) => {
                           const linked = products.find(p => p.id === ing.ingredient_id);
                           const vol = getProductVolume(linked);
-                          const qty = parseFloat(ing.quantity) || 0;
+                          const qty = parseBrNumber(ing.quantity);
                           const compUnits = getCompatibleUnits(linked);
                           const unit = ing.unit || compUnits[0]?.value || 'un';
                           let frac = qty;
@@ -4715,7 +4752,7 @@ function Products() {
                           if (items.length > 0) {
                             const costs = items.map((i: any) => {
                               const linked = products.find(p => p.id === i.linked_product_id);
-                              const qty = parseFloat(i.quantity) || 1;
+                              const qty = parseBrNumber(i.quantity) > 0 ? parseBrNumber(i.quantity) : 1;
                               return (linked?.cost_price || 0) * qty;
                             }).filter((c: number) => c > 0);
                             const avg = costs.length > 0 ? costs.reduce((a: number, b: number) => a + b, 0) / costs.length : 0;
@@ -4727,7 +4764,6 @@ function Products() {
                       })()}
                       defaultValue={productType !== 'composition' ? editingProduct?.cost_price : undefined}
                       readOnly={productType === 'composition'}
-                      onInput={e => { const el = e.target as HTMLInputElement; const p = el.value.split('.'); if (p[1]?.length > 2) el.value = parseFloat(el.value).toFixed(2); }} 
                       className={`w-full bg-slate-800 border rounded-lg px-4 py-2 outline-none ${productType === 'composition' ? 'border-amber-500/40 text-amber-300 font-bold bg-slate-800/80 cursor-not-allowed' : 'border-slate-700 focus:ring-2 focus:ring-blue-500'}`} 
                     />
                   </div>
@@ -4735,7 +4771,7 @@ function Products() {
                     <>
                       <div>
                         <label className="block text-sm font-medium text-slate-400 mb-1">Estoque</label>
-                        <input name="stock" type="number" step="0.001" defaultValue={editingProduct?.stock} required className="w-full bg-slate-800 border border-slate-700 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 outline-none" />
+                        <input name="stock" type="text" inputMode="decimal" defaultValue={editingProduct?.stock} required className="w-full bg-slate-800 border border-slate-700 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 outline-none" />
                       </div>
                       <div>
                         <label className="block text-sm font-medium text-slate-400 mb-1">Formato de Compra</label>
@@ -4762,8 +4798,8 @@ function Products() {
                         </label>
                         <div className="flex gap-2">
                           <input 
-                            type="number" 
-                            step="0.001"
+                            type="text" 
+                            inputMode="decimal"
                             value={packageSize} 
                             onChange={(e) => setPackageSize(e.target.value)}
                             placeholder="Ex: 1 ou 900" 
@@ -4784,7 +4820,7 @@ function Products() {
 
                         {/* FEEDBACK IMEDIATO COM CONVERSÃO AUTOMÁTICA */}
                         {(() => {
-                          const num = parseFloat(packageSize) || 0;
+                          const num = parseBrNumber(packageSize);
                           if (num <= 0) return null;
                           let converted = num;
                           let label = '';
@@ -5032,10 +5068,10 @@ function Products() {
                             <div className="flex items-center gap-1.5 shrink-0">
                               <span className="text-[11px] text-slate-400 font-bold uppercase hidden md:inline">Baixa:</span>
                               <input
-                                type="number"
-                                step="any"
+                                type="text"
+                                inputMode="decimal"
                                 value={ing.quantity === undefined ? '' : ing.quantity}
-                                onChange={(e) => updateIngredient(index, 'quantity', parseFloat(e.target.value))}
+                                onChange={(e) => updateIngredient(index, 'quantity', e.target.value)}
                                 className="w-24 bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-bold text-white text-center outline-none transition-colors"
                                 placeholder={currentUnit === 'ml' ? '250' : currentUnit === 'g' ? '400' : '1'}
                                 title="Valor a ser retirado do estoque por venda"
@@ -5065,7 +5101,7 @@ function Products() {
                                 <span className="font-semibold text-emerald-400">📦 Baixa:</span>
                                 {(() => {
                                   const vol = getProductVolume(linkedProd);
-                                  const qtyNum = parseFloat(ing.quantity) || 0;
+                                  const qtyNum = parseBrNumber(ing.quantity);
                                   const fmt = linkedProd.purchase_unit || (type === 'liquid' ? 'Garrafa' : (type === 'solid' || type === 'ice') ? 'Pacote' : 'Unidade');
                                   if (currentUnit === 'ml' && vol > 1) {
                                     const frac = (qtyNum / vol).toFixed(2);
@@ -5095,11 +5131,18 @@ function Products() {
                                         <strong className="text-white">{qtyNum} kg</strong> (= {frac} {fmt})
                                       </span>
                                     );
+                                  } else if (currentUnit === 'un' && vol > 1) {
+                                    const frac = (qtyNum / vol).toFixed(2);
+                                    return (
+                                      <span>
+                                        <strong className="text-white">{qtyNum} Unidade(s)</strong> (= {frac} {fmt} de {vol} un)
+                                      </span>
+                                    );
                                   } else {
                                     return (
                                       <span>
                                         <strong className="text-white">{qtyNum} {fmt} inteira(s)</strong>
-                                        {vol > 1 ? ` (${vol}${type === 'liquid' ? 'ml' : 'g'})` : ''}
+                                        {vol > 1 ? ` (${vol} un)` : ''}
                                       </span>
                                     );
                                   }
@@ -5108,10 +5151,16 @@ function Products() {
                                 <span className="font-semibold text-sky-400">📊 Estoque:</span>
                                 {(() => {
                                   const vol = getProductVolume(linkedProd);
-                                  const fmt = linkedProd.purchase_unit || (type === 'liquid' ? 'Garrafa(s)' : (type === 'solid' || type === 'ice') ? 'Pacote(s)' : 'Unidade(s)');
+                                  const fmt = linkedProd.purchase_unit || (type === 'liquid' ? 'Garrafa(s)' : (type === 'solid' || type === 'ice' || type === 'package_unit') ? 'Pacote(s)' : 'Unidade(s)');
                                   const stockVal = Number(linkedProd.stock) || 0;
                                   const totalVol = vol > 1 ? stockVal * vol : 0;
-                                  const volStr = totalVol > 0 ? (type === 'liquid' || type === 'ice' ? ` (${totalVol.toLocaleString('pt-BR')} ml)` : ` (${totalVol.toLocaleString('pt-BR')} g)`) : '';
+                                  const volStr = totalVol > 0 ? (
+                                    type === 'liquid' || type === 'ice' 
+                                      ? ` (${totalVol.toLocaleString('pt-BR')} ml)` 
+                                      : type === 'package_unit'
+                                      ? ` (${totalVol.toLocaleString('pt-BR')} un)`
+                                      : ` (${totalVol.toLocaleString('pt-BR')} g)`
+                                  ) : '';
                                   return (
                                     <span>
                                       <strong className="text-white">{stockVal} {fmt}</strong>
@@ -5123,13 +5172,14 @@ function Products() {
                               <div className="text-right">
                                 {(() => {
                                   const vol = getProductVolume(linkedProd);
-                                  const qtyNum = parseFloat(ing.quantity) || 0;
+                                  const qtyNum = parseBrNumber(ing.quantity);
                                   const costUnit = linkedProd.cost_price || 0;
                                   let frac = qtyNum;
                                   if (currentUnit === 'ml' && vol > 1) frac = qtyNum / vol;
                                   else if (currentUnit === 'L') frac = (qtyNum * 1000) / (vol > 1 ? vol : 1000);
                                   else if (currentUnit === 'g' && vol > 1) frac = qtyNum / vol;
                                   else if (currentUnit === 'kg') frac = (qtyNum * 1000) / (vol > 1 ? vol : 1000);
+                                  else if (currentUnit === 'un' && vol > 1) frac = qtyNum / vol;
                                   const costTotal = frac * costUnit;
                                   return (
                                     <span>
@@ -5307,10 +5357,10 @@ function Products() {
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   <span className="text-[11px] text-slate-400 font-bold uppercase hidden md:inline">Baixa:</span>
                                   <input
-                                    type="number"
-                                    step="any"
+                                    type="text"
+                                    inputMode="decimal"
                                     value={item.quantity === undefined ? '' : item.quantity}
-                                    onChange={(e) => updateModifierItem(gIdx, iIdx, 'quantity', parseFloat(e.target.value))}
+                                    onChange={(e) => updateModifierItem(gIdx, iIdx, 'quantity', e.target.value)}
                                     className="w-24 bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-lg px-3 py-2 text-xs font-bold text-white text-center outline-none transition-colors"
                                     placeholder={currentUnit === 'ml' ? '250' : currentUnit === 'g' ? '400' : '1'}
                                     title="Valor a ser retirado do estoque por venda"
@@ -5381,11 +5431,18 @@ function Products() {
                                             <strong className="text-white">{qtyNum} kg</strong> (= {frac} {fmt})
                                           </span>
                                         );
+                                      } else if (currentUnit === 'un' && vol > 1) {
+                                        const frac = (qtyNum / vol).toFixed(2);
+                                        return (
+                                          <span>
+                                            <strong className="text-white">{qtyNum} Unidade(s)</strong> (= {frac} {fmt} de {vol} un)
+                                          </span>
+                                        );
                                       } else {
                                         return (
                                           <span>
                                             <strong className="text-white">{qtyNum} {fmt} inteira(s)</strong>
-                                            {vol > 1 ? ` (${vol}${type === 'liquid' ? 'ml' : 'g'})` : ''}
+                                            {vol > 1 ? ` (${vol} un)` : ''}
                                           </span>
                                         );
                                       }
@@ -5394,10 +5451,16 @@ function Products() {
                                     <span className="font-semibold text-sky-400">📊 Estoque:</span>
                                     {(() => {
                                       const vol = getProductVolume(linkedProd);
-                                      const fmt = linkedProd.purchase_unit || (type === 'liquid' ? 'Garrafa(s)' : (type === 'solid' || type === 'ice') ? 'Pacote(s)' : 'Unidade(s)');
+                                      const fmt = linkedProd.purchase_unit || (type === 'liquid' ? 'Garrafa(s)' : (type === 'solid' || type === 'ice' || type === 'package_unit') ? 'Pacote(s)' : 'Unidade(s)');
                                       const stockVal = Number(linkedProd.stock) || 0;
                                       const totalVol = vol > 1 ? stockVal * vol : 0;
-                                      const volStr = totalVol > 0 ? (type === 'liquid' || type === 'ice' ? ` (${totalVol.toLocaleString('pt-BR')} ml)` : ` (${totalVol.toLocaleString('pt-BR')} g)`) : '';
+                                      const volStr = totalVol > 0 ? (
+                                        type === 'liquid' || type === 'ice' 
+                                          ? ` (${totalVol.toLocaleString('pt-BR')} ml)` 
+                                          : type === 'package_unit'
+                                          ? ` (${totalVol.toLocaleString('pt-BR')} un)`
+                                          : ` (${totalVol.toLocaleString('pt-BR')} g)`
+                                      ) : '';
                                       return (
                                         <span>
                                           <strong className="text-white">{stockVal} {fmt}</strong>

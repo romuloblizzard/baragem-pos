@@ -788,22 +788,32 @@ export default function Waiter() {
       const serviceValue = includeServiceFee ? (subtotal - totalDiscount) * 0.1 : 0;
       const finalTotal = subtotal - totalDiscount + serviceValue + coverFee;
 
+      const totalAlreadyPaid = ordersToPay.reduce((acc, order) => {
+        return acc + (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+      }, 0);
+      const totalRemaining = Math.max(0, parseFloat((finalTotal - totalAlreadyPaid).toFixed(2)));
+
       for (const order of ordersToPay) {
         const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
         const proportion = subtotal > 0 ? orderSubtotal / subtotal : 1 / ordersToPay.length;
         const orderTotal = (orderSubtotal - (Math.min(orderSubtotal, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100))) * (1 + (includeServiceFee ? 0.1 : 0)) + coverFee * proportion;
+        const orderAlreadyPaid = (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+        const orderRemaining = Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
+
+        const orderProportion = totalRemaining > 0 ? orderRemaining / totalRemaining : proportion;
 
         const orderEntries = splitEntries.map(e => ({
           method: e.method,
-          amount: parseFloat((e.amount * proportion).toFixed(2))
+          amount: parseFloat((e.amount * orderProportion).toFixed(2))
         }));
-        // Adjust last entry to correct rounding so sum equals orderTotal
+        // Adjust last entry to correct rounding so sum equals orderRemaining (abate o que ja foi pago antes)
         const entrySum = orderEntries.reduce((s, e) => s + e.amount, 0);
         if (orderEntries.length > 0) {
-          orderEntries[orderEntries.length - 1].amount = Math.max(0, parseFloat((orderEntries[orderEntries.length - 1].amount + (orderTotal - entrySum)).toFixed(2)));
+          orderEntries[orderEntries.length - 1].amount = Math.max(0, parseFloat((orderEntries[orderEntries.length - 1].amount + (orderRemaining - entrySum)).toFixed(2)));
         }
 
-        await api.paySplitOrder(order.id, orderEntries);
+        const validEntries = orderEntries.filter(e => e.amount > 0);
+        await api.paySplitOrder(order.id, validEntries);
       }
 
       // Imprimir automaticamente no servidor (não abre caixa de diálogo no cliente)
