@@ -550,6 +550,32 @@ function Dashboard({ stats, period, setPeriod }: { stats: any, period: 'daily' |
       const subtotal = ordersToClose.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
       const serviceValue = includeServiceFee ? subtotal * 0.1 : 0;
 
+      let totalRemainingToPaySum = 0;
+      for (const order of ordersToClose) {
+        const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
+        const proportion = subtotal > 0 ? orderSubtotal / subtotal : 0;
+        const orderFees = (serviceValue + coverFee) * proportion;
+        const orderTotal = orderSubtotal + orderFees;
+        const orderAlreadyPaid = (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+        totalRemainingToPaySum += Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
+      }
+
+      let tenderedVal: number | undefined = undefined;
+      let changeVal: number | undefined = undefined;
+
+      if (method === 'cash' && totalRemainingToPaySum > 0.01) {
+        const promptInput = window.prompt(`Total a pagar: R$ ${totalRemainingToPaySum.toFixed(2)}\n\nDigite o valor em dinheiro entregue pelo cliente (ou clique em OK para valor exato):`, totalRemainingToPaySum.toFixed(2));
+        if (promptInput === null) {
+          setIsProcessingPayment(false);
+          return;
+        }
+        const parsedTendered = parseFloat(promptInput.replace(',', '.'));
+        if (!isNaN(parsedTendered) && parsedTendered > totalRemainingToPaySum) {
+          tenderedVal = parsedTendered;
+          changeVal = parseFloat((parsedTendered - totalRemainingToPaySum).toFixed(2));
+        }
+      }
+
       for (const order of ordersToClose) {
         const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
         const proportion = subtotal > 0 ? orderSubtotal / subtotal : 0;
@@ -558,9 +584,18 @@ function Dashboard({ stats, period, setPeriod }: { stats: any, period: 'daily' |
         const orderAlreadyPaid = (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
         const orderRemainingToPay = Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
 
-        await api.payOrder(order.id, orderRemainingToPay, method);
+        const orderTendered = tenderedVal && totalRemainingToPaySum > 0 ? parseFloat((tenderedVal * (orderRemainingToPay / totalRemainingToPaySum)).toFixed(2)) : undefined;
+        const orderChange = changeVal && totalRemainingToPaySum > 0 ? parseFloat((changeVal * (orderRemainingToPay / totalRemainingToPaySum)).toFixed(2)) : undefined;
+
+        await api.payOrder(order.id, orderRemainingToPay, method, orderTendered, orderChange);
       }
-      alert(`${ordersToClose.length} pedido(s) fechado(s) com sucesso!`);
+
+      if (changeVal && changeVal > 0) {
+        alert(`${ordersToClose.length} pedido(s) fechado(s) com sucesso!\n\n💰 DEVOLVER TROCO: R$ ${changeVal.toFixed(2)} (Recebeu: R$ ${tenderedVal?.toFixed(2)})`);
+      } else {
+        alert(`${ordersToClose.length} pedido(s) fechado(s) com sucesso!`);
+      }
+
       setIsPaymentModalOpen(false);
       setSelectedOrders([]);
       setViewDetailsOrder(null);
@@ -5702,50 +5737,83 @@ function Cashier({ stats }: { stats: any }) {
     if (!closedSessionData) return;
 
     const session = closedSessionData;
-    const date = new Date(session.closed_at).toLocaleString('pt-BR');
+    const dateClose = new Date(session.closed_at).toLocaleString('pt-BR');
+    const dateOpen = session.opened_at ? new Date(session.opened_at).toLocaleString('pt-BR') : '-';
     const initial = Number(session.initial_balance) || 0;
-    const sales = Number(session.total_cash_sales) || 0;
-    const subtotal = initial + sales;
+    const cashSales = Number(session.total_cash_sales) || 0;
+    const pixSales = Number(session.total_pix_sales) || 0;
+    const debitSales = Number(session.total_debit_sales) || 0;
+    const creditSales = Number(session.total_credit_sales) || 0;
+    const totalEletronic = pixSales + debitSales + creditSales;
+    const totalRevenue = Number(session.total_revenue) || (cashSales + totalEletronic);
+
+    const cashSubtotal = initial + cashSales;
     const amortization = Number(session.amortization) || 0;
-    const final = Number(session.final_balance) || 0;
+    const finalCashInDrawer = Number(session.final_balance) || 0;
 
     const content = `
-      <div style="font-family: monospace; width: 300px; padding: 20px; font-size: 12px;">
-        <h2 style="text-align: center; margin: 0;">FECHAMENTO DE CAIXA</h2>
-        <p style="text-align: center; margin: 5px 0 20px 0;">${settings.establishment_name || 'Baragem POS'}</p>
+      <div style="font-family: monospace; width: 300px; padding: 15px; font-size: 12px; color: #000; line-height: 1.4;">
+        <h2 style="text-align: center; margin: 0 0 5px 0; font-size: 16px;">FECHAMENTO DE CAIXA</h2>
+        <p style="text-align: center; margin: 0 0 15px 0; font-weight: bold;">${settings.establishment_name || 'BARAGEM POS'}</p>
         
-        <p>Data: ${date}</p>
-        <hr style="border-top: 1px dashed #000; margin: 10px 0;">
+        <div style="font-size: 11px; margin-bottom: 10px;">
+          <div><b>Abertura:</b> ${dateOpen}</div>
+          <div><b>Fechamento:</b> ${dateClose}</div>
+        </div>
         
+        <hr style="border-top: 1px dashed #000; margin: 8px 0;">
+        <div style="font-weight: bold; text-transform: uppercase; margin-bottom: 6px;">1. MOVIMENTO DE GAVETA (DINHEIRO)</div>
         <div style="display: flex; justify-content: space-between;">
           <span>Saldo Inicial (Fundo):</span>
           <span>R$ ${initial.toFixed(2)}</span>
         </div>
         <div style="display: flex; justify-content: space-between;">
-          <span>Vendas em Dinheiro:</span>
-          <span>R$ ${sales.toFixed(2)}</span>
+          <span>(+) Vendas em Dinheiro:</span>
+          <span>R$ ${cashSales.toFixed(2)}</span>
         </div>
-        
-        <hr style="border-top: 1px dashed #000; margin: 10px 0;">
-        
-        <div style="display: flex; justify-content: space-between; font-weight: bold;">
-          <span>Subtotal:</span>
-          <span>R$ ${subtotal.toFixed(2)}</span>
+        <div style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dotted #ccc; padding-top: 3px; margin-top: 3px;">
+          <span>Total em Dinheiro na Gaveta:</span>
+          <span>R$ ${cashSubtotal.toFixed(2)}</span>
+        </div>
+        <div style="display: flex; justify-content: space-between; color: #c00;">
+          <span>(-) Amortização/Sangria:</span>
+          <span>- R$ ${amortization.toFixed(2)}</span>
+        </div>
+        <div style="display: flex; justify-content: space-between; font-size: 14px; font-weight: bold; border-top: 1px dashed #000; padding-top: 4px; margin-top: 4px;">
+          <span>SALDO FINAL DA GAVETA:</span>
+          <span>R$ ${finalCashInDrawer.toFixed(2)}</span>
+        </div>
+
+        <hr style="border-top: 1px dashed #000; margin: 12px 0 8px 0;">
+        <div style="font-weight: bold; text-transform: uppercase; margin-bottom: 6px;">2. PAGAMENTOS ELETRÔNICOS</div>
+        <div style="display: flex; justify-content: space-between;">
+          <span>Vendas via PIX:</span>
+          <span>R$ ${pixSales.toFixed(2)}</span>
         </div>
         <div style="display: flex; justify-content: space-between;">
-          <span>(-) Amortização/Sangria:</span>
-          <span>R$ ${amortization.toFixed(2)}</span>
+          <span>Vendas Cartão Débito:</span>
+          <span>R$ ${debitSales.toFixed(2)}</span>
         </div>
-        
-        <hr style="border-top: 1px dashed #000; margin: 10px 0;">
-        
-        <div style="display: flex; justify-content: space-between; font-size: 16px; font-weight: bold;">
-          <span>SALDO FINAL (Gaveta):</span>
-          <span>R$ ${final.toFixed(2)}</span>
+        <div style="display: flex; justify-content: space-between;">
+          <span>Vendas Cartão Crédito:</span>
+          <span>R$ ${creditSales.toFixed(2)}</span>
         </div>
-        
-        <br><br><br>
-        <div style="text-align: center; border-top: 1px solid #000; width: 80%; margin: 0 auto;">
+        <div style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dotted #ccc; padding-top: 3px; margin-top: 3px;">
+          <span>Subtotal Eletrônico:</span>
+          <span>R$ ${totalEletronic.toFixed(2)}</span>
+        </div>
+
+        <hr style="border-top: 1px dashed #000; margin: 12px 0 8px 0;">
+        <div style="display: flex; justify-content: space-between; font-size: 14px; font-weight: 900;">
+          <span>TOTAL FATURADO NO DIA:</span>
+          <span>R$ ${totalRevenue.toFixed(2)}</span>
+        </div>
+        <div style="font-size: 10px; color: #555; text-align: center; margin-top: 4px;">
+          (Dinheiro R$ ${cashSales.toFixed(2)} + Eletrônico R$ ${totalEletronic.toFixed(2)})
+        </div>
+
+        <br><br>
+        <div style="text-align: center; border-top: 1px solid #000; width: 85%; margin: 0 auto; padding-top: 5px;">
           <span style="font-size: 10px;">Assinatura do Responsável</span>
         </div>
       </div>
@@ -5807,22 +5875,44 @@ function Cashier({ stats }: { stats: any }) {
 
         {/* Current Session Stats (if open) */}
         {cashierStatus?.status === 'open' && (
-          <div className="bg-slate-900/50 border border-slate-800 p-6 rounded-2xl space-y-4">
+          <div className="bg-slate-900/50 border border-slate-800 p-6 rounded-2xl space-y-3">
             <h3 className="font-bold text-slate-200 border-b border-slate-800 pb-2">Resumo da Sessão Atual</h3>
 
-            <div className="flex justify-between items-center">
-              <span className="text-slate-400">Saldo Inicial (Fundo)</span>
-              <span className="font-mono font-bold text-slate-200">R$ {Number(cashierStatus.session.initial_balance || 0).toFixed(2)}</span>
-            </div>
+            <div className="space-y-2">
+              <div className="flex justify-between items-center text-sm">
+                <span className="text-slate-400">🪙 Saldo Inicial (Fundo antes de abrir)</span>
+                <span className="font-mono font-bold text-slate-200">R$ {Number(cashierStatus.session.initial_balance || 0).toFixed(2)}</span>
+              </div>
 
-            <div className="flex justify-between items-center">
-              <span className="text-slate-400">Vendas em Dinheiro</span>
-              <span className="font-mono font-bold text-emerald-400">+ R$ {Number(cashierStatus.session.current_cash_sales || 0).toFixed(2)}</span>
-            </div>
+              <div className="flex justify-between items-center text-sm">
+                <span className="text-slate-400">💵 Vendas em Dinheiro</span>
+                <span className="font-mono font-bold text-emerald-400">+ R$ {Number(cashierStatus.session.total_cash_sales || 0).toFixed(2)}</span>
+              </div>
 
-            <div className="pt-4 border-t border-slate-800 flex justify-between items-center">
-              <span className="text-slate-200 font-bold">Total em Caixa (Estimado)</span>
-              <span className="font-mono font-bold text-xl text-white">R$ {Number(cashierStatus.session.current_balance || 0).toFixed(2)}</span>
+              <div className="flex justify-between items-center p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20">
+                <span className="text-emerald-300 font-bold text-sm">Total em Gaveta (Estimado)</span>
+                <span className="font-mono font-black text-emerald-400 text-base">R$ {(Number(cashierStatus.session.initial_balance || 0) + Number(cashierStatus.session.total_cash_sales || 0)).toFixed(2)}</span>
+              </div>
+
+              <div className="pt-2 border-t border-slate-800 space-y-1.5 text-xs text-slate-400">
+                <div className="flex justify-between">
+                  <span>💠 PIX:</span>
+                  <span className="font-mono font-semibold text-cyan-400">R$ {Number(cashierStatus.session.total_pix_sales || 0).toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>💳 Cartão de Débito:</span>
+                  <span className="font-mono font-semibold text-blue-400">R$ {Number(cashierStatus.session.total_debit_sales || 0).toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>💳 Cartão de Crédito:</span>
+                  <span className="font-mono font-semibold text-purple-400">R$ {Number(cashierStatus.session.total_credit_sales || 0).toFixed(2)}</span>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-800 flex justify-between items-center">
+                <span className="text-slate-200 font-bold text-sm">Total Faturado no Dia</span>
+                <span className="font-mono font-bold text-lg text-white">R$ {Number(cashierStatus.session.total_revenue || 0).toFixed(2)}</span>
+              </div>
             </div>
           </div>
         )}
@@ -5833,13 +5923,14 @@ function Cashier({ stats }: { stats: any }) {
         <div className="bg-blue-900/20 border border-blue-500/30 p-6 rounded-2xl flex justify-between items-center animate-in fade-in slide-in-from-top-4">
           <div>
             <h3 className="font-bold text-blue-400">Caixa Fechado com Sucesso!</h3>
-            <p className="text-sm text-slate-400">Saldo Final: R$ {Number(closedSessionData.final_balance || 0).toFixed(2)}</p>
+            <p className="text-sm text-slate-300 mt-1">Saldo Final na Gaveta: <b>R$ {Number(closedSessionData.final_balance || 0).toFixed(2)}</b></p>
+            <p className="text-xs text-slate-400">Faturamento Total do Dia: R$ {Number(closedSessionData.total_revenue || 0).toFixed(2)}</p>
           </div>
           <button
             onClick={handlePrintReceipt}
-            className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-lg flex items-center gap-2 font-medium transition-colors"
+            className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-lg flex items-center gap-2 font-medium transition-colors shadow-lg shadow-blue-900/30"
           >
-            <Printer size={18} /> Imprimir Recibo
+            <Printer size={18} /> Imprimir Recibo Completo
           </button>
         </div>
       )}
@@ -5847,17 +5938,63 @@ function Cashier({ stats }: { stats: any }) {
       {/* Modal */}
       {isModalOpen && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-6 shadow-2xl animate-in zoom-in duration-200">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-lg p-6 shadow-2xl animate-in zoom-in duration-200">
             <h3 className="text-xl font-bold mb-4 text-white">
-              {modalType === 'open' ? 'Abrir Caixa' : 'Fechar Caixa'}
+              {modalType === 'open' ? 'Abrir Caixa' : 'Fechamento de Caixa - Conferência'}
             </h3>
 
+            {/* Demonstrativo Completo do Dia ao Fechar */}
+            {modalType === 'close' && cashierStatus?.session && (
+              <div className="mb-5 p-3.5 bg-slate-950/80 border border-slate-800 rounded-xl space-y-2 text-xs">
+                <div className="font-bold text-slate-300 text-sm border-b border-slate-800 pb-1.5 flex justify-between items-center">
+                  <span>Demonstrativo da Sessão</span>
+                  <span className="text-[11px] text-slate-500 font-normal">
+                    Aberto às {new Date(cashierStatus.session.opened_at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                </div>
+                
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex justify-between text-slate-400">
+                    <span>🪙 Saldo Inicial (Fundo antes de abrir):</span>
+                    <span className="font-mono font-bold text-slate-200">R$ {Number(cashierStatus.session.initial_balance || 0).toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-400">
+                    <span>💵 Vendas em Dinheiro Recebidas:</span>
+                    <span className="font-mono font-bold text-emerald-400">+ R$ {Number(cashierStatus.session.total_cash_sales || 0).toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-200 font-bold bg-slate-900/60 p-2 rounded-lg border border-slate-800">
+                    <span>Total em Dinheiro na Gaveta:</span>
+                    <span className="font-mono text-emerald-400 text-sm">R$ {(Number(cashierStatus.session.initial_balance || 0) + Number(cashierStatus.session.total_cash_sales || 0)).toFixed(2)}</span>
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-800 space-y-1 text-slate-400">
+                  <div className="flex justify-between">
+                    <span>💠 PIX Recebido:</span>
+                    <span className="font-mono font-semibold text-cyan-400">R$ {Number(cashierStatus.session.total_pix_sales || 0).toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>💳 Cartão de Débito:</span>
+                    <span className="font-mono font-semibold text-blue-400">R$ {Number(cashierStatus.session.total_debit_sales || 0).toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>💳 Cartão de Crédito:</span>
+                    <span className="font-mono font-semibold text-purple-400">R$ {Number(cashierStatus.session.total_credit_sales || 0).toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-200 font-bold pt-1.5 border-t border-slate-800">
+                    <span>📊 TOTAL FATURADO NO DIA:</span>
+                    <span className="font-mono text-white text-sm">R$ {Number(cashierStatus.session.total_revenue || 0).toFixed(2)}</span>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="mb-6">
-              <label className="block text-sm font-medium text-slate-400 mb-2">
-                {modalType === 'open' ? 'Valor de Fundo de Caixa (Troco Inicial)' : 'Valor de Amortização / Sangria'}
+              <label className="block text-sm font-medium text-slate-300 mb-2">
+                {modalType === 'open' ? 'Valor de Fundo de Caixa (Troco Inicial)' : 'Valor de Amortização / Sangria (Retirada da Gaveta)'}
               </label>
               <div className="relative">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500">R$</span>
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 font-bold">R$</span>
                 <input
                   type="number"
                   step="0.01"
@@ -5870,10 +6007,22 @@ function Cashier({ stats }: { stats: any }) {
                 />
               </div>
               {modalType === 'close' && (
-                <p className="text-xs text-slate-500 mt-2">
-                  Informe o valor retirado do caixa para depósito ou pagamento de despesas.
-                  O sistema calculará o saldo final subtraindo este valor do total em caixa.
-                </p>
+                <>
+                  <p className="text-xs text-slate-500 mt-2">
+                    Informe o valor em dinheiro retirado do caixa para depósito, cofre ou pagamento de despesas.
+                  </p>
+                  {cashierStatus?.session && (
+                    <div className="mt-3 p-3 bg-slate-950 border border-slate-800 rounded-xl flex justify-between items-center">
+                      <div>
+                        <span className="text-xs text-slate-400 block font-medium">Saldo Final Restante na Gaveta:</span>
+                        <span className="text-[11px] text-slate-500">(Dinheiro esperado - Sangria informada)</span>
+                      </div>
+                      <span className="text-lg font-black text-emerald-400 font-mono">
+                        R$ {Math.max(0, (Number(cashierStatus.session.initial_balance || 0) + Number(cashierStatus.session.total_cash_sales || 0)) - (parseFloat(inputValue) || 0)).toFixed(2)}
+                      </span>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
@@ -5886,9 +6035,9 @@ function Cashier({ stats }: { stats: any }) {
               </button>
               <button
                 onClick={modalType === 'open' ? handleOpenCashier : handleCloseCashier}
-                className={`flex-1 ${modalType === 'open' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-red-600 hover:bg-red-500'} text-white py-3 rounded-xl font-bold transition-colors`}
+                className={`flex-1 ${modalType === 'open' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-red-600 hover:bg-red-500'} text-white py-3 rounded-xl font-bold transition-colors shadow-lg`}
               >
-                Confirmar
+                {modalType === 'open' ? 'Abrir Caixa' : 'Confirmar Fechamento'}
               </button>
             </div>
           </div>

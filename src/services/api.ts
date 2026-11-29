@@ -852,20 +852,47 @@ export const api = {
     if (updateError) throw updateError;
     return { success: true };
   },
-  payOrder: async (orderId: number, amount: number, method: string) => {
+  insertTransaction: async (tx: { order_id: number; amount: number; method: string; employee_id?: string | null; amount_tendered?: number; change_amount?: number }) => {
+    const payload: any = {
+      order_id: tx.order_id,
+      amount: tx.amount,
+      method: tx.method,
+      employee_id: tx.employee_id || null
+    };
+    if (tx.amount_tendered != null && !isNaN(tx.amount_tendered)) payload.amount_tendered = tx.amount_tendered;
+    if (tx.change_amount != null && !isNaN(tx.change_amount)) payload.change_amount = tx.change_amount;
+
+    const { error } = await supabase.from('transactions').insert(payload);
+    if (error) {
+      if (error.message?.includes('amount_tendered') || error.message?.includes('change_amount') || (error as any).code === 'PGRST204') {
+        const { error: fallbackError } = await supabase.from('transactions').insert({
+          order_id: tx.order_id,
+          amount: tx.amount,
+          method: tx.method,
+          employee_id: tx.employee_id || null
+        });
+        if (fallbackError) throw fallbackError;
+      } else {
+        throw error;
+      }
+    }
+  },
+
+  payOrder: async (orderId: number, amount: number, method: string, tendered?: number, change?: number) => {
     // Prevent double payments
     const { data: order } = await supabase.from('orders').select('status').eq('id', orderId).single();
     if (order?.status === 'paid') return { success: true };
 
     const employee_id = localStorage.getItem('pos_employee_id');
     if (amount > 0) {
-      const { error: txError } = await supabase.from('transactions').insert({
+      await api.insertTransaction({
         order_id: orderId,
         amount,
         method,
-        employee_id: employee_id || null
+        employee_id: employee_id || null,
+        amount_tendered: tendered,
+        change_amount: change
       });
-      if (txError) throw txError;
     }
 
     const attendant_name = localStorage.getItem('pos_employee_name');
@@ -881,17 +908,18 @@ export const api = {
     return { success: true };
   },
 
-  payPartialOrder: async (orderId: number, entries: Array<{ amount: number; method: string }>) => {
+  payPartialOrder: async (orderId: number, entries: Array<{ amount: number; method: string; tendered?: number; change?: number }>) => {
     const employee_id = localStorage.getItem('pos_employee_id');
     for (const entry of entries) {
       if (entry.amount <= 0) continue;
-      const { error } = await supabase.from('transactions').insert({
+      await api.insertTransaction({
         order_id: orderId,
         amount: entry.amount,
         method: entry.method,
-        employee_id: employee_id || null
+        employee_id: employee_id || null,
+        amount_tendered: entry.tendered,
+        change_amount: entry.change
       });
-      if (error) throw error;
     }
     
     // Set conference_print_requested to true so printer outputs the updated conference with partial payment
@@ -903,7 +931,7 @@ export const api = {
     return { success: true };
   },
 
-  paySplitOrder: async (orderId: number, entries: Array<{ amount: number; method: string }>) => {
+  paySplitOrder: async (orderId: number, entries: Array<{ amount: number; method: string; tendered?: number; change?: number }>) => {
     // Prevent double payments
     const { data: order } = await supabase.from('orders').select('status').eq('id', orderId).single();
     if (order?.status === 'paid') return { success: true };
@@ -911,13 +939,14 @@ export const api = {
     const employee_id = localStorage.getItem('pos_employee_id');
     for (const entry of entries) {
       if (entry.amount <= 0) continue;
-      const { error } = await supabase.from('transactions').insert({
+      await api.insertTransaction({
         order_id: orderId,
         amount: entry.amount,
         method: entry.method,
-        employee_id: employee_id || null
+        employee_id: employee_id || null,
+        amount_tendered: entry.tendered,
+        change_amount: entry.change
       });
-      if (error) throw error;
     }
     const attendant_name = localStorage.getItem('pos_employee_name');
     const { error: updError } = await supabase.from('orders').update({
@@ -1118,18 +1147,30 @@ export const api = {
     if (currentSession) {
       const { data: txData } = await supabase
         .from('transactions')
-        .select('amount')
-        .eq('method', 'cash')
+        .select('amount, method')
         .gte('created_at', currentSession.opened_at);
 
-      const totalCashSales = txData ? txData.reduce((acc, tx) => acc + Number(tx.amount), 0) : 0;
+      const txs = txData || [];
+      const totalCashSales = txs.filter(t => t.method === 'cash').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+      const totalPixSales = txs.filter(t => t.method === 'pix').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+      const totalDebitSales = txs.filter(t => t.method === 'debit').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+      const totalCreditSales = txs.filter(t => t.method === 'credit' || t.method === 'card').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+      const totalRevenue = totalCashSales + totalPixSales + totalDebitSales + totalCreditSales;
+      const initialBalance = Number(currentSession.initial_balance || 0);
+      const currentCashInDrawer = initialBalance + totalCashSales;
 
       return {
         status: 'open',
         session: {
           ...currentSession,
+          initial_balance: initialBalance,
+          total_cash_sales: totalCashSales,
+          total_pix_sales: totalPixSales,
+          total_debit_sales: totalDebitSales,
+          total_credit_sales: totalCreditSales,
+          total_revenue: totalRevenue,
           current_cash_sales: totalCashSales,
-          current_balance: Number(currentSession.initial_balance) + totalCashSales
+          current_balance: currentCashInDrawer
         }
       };
     } else {
@@ -1141,7 +1182,34 @@ export const api = {
         .limit(1)
         .maybeSingle();
 
-      return { status: 'closed', last_session: lastSession || null };
+      if (lastSession) {
+        const { data: txData } = await supabase
+          .from('transactions')
+          .select('amount, method')
+          .gte('created_at', lastSession.opened_at)
+          .lte('created_at', lastSession.closed_at || new Date().toISOString());
+
+        const txs = txData || [];
+        const totalCashSales = Number(lastSession.total_cash_sales) || txs.filter(t => t.method === 'cash').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+        const totalPixSales = Number(lastSession.total_pix_sales) || txs.filter(t => t.method === 'pix').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+        const totalDebitSales = Number(lastSession.total_debit_sales) || txs.filter(t => t.method === 'debit').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+        const totalCreditSales = Number(lastSession.total_credit_sales) || txs.filter(t => t.method === 'credit' || t.method === 'card').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+        const totalRevenue = Number(lastSession.total_revenue) || (totalCashSales + totalPixSales + totalDebitSales + totalCreditSales);
+
+        return {
+          status: 'closed',
+          last_session: {
+            ...lastSession,
+            total_cash_sales: totalCashSales,
+            total_pix_sales: totalPixSales,
+            total_debit_sales: totalDebitSales,
+            total_credit_sales: totalCreditSales,
+            total_revenue: totalRevenue
+          }
+        };
+      }
+
+      return { status: 'closed', last_session: null };
     }
   },
   openCashier: async (initialBalance: number) => {
@@ -1163,25 +1231,69 @@ export const api = {
 
     if (!currentSession) throw new Error("No open cashier session");
 
+    const closedAt = new Date().toISOString();
     const { data: txData } = await supabase
       .from('transactions')
-      .select('amount')
-      .eq('method', 'cash')
-      .gte('created_at', currentSession.opened_at);
+      .select('amount, method')
+      .gte('created_at', currentSession.opened_at)
+      .lte('created_at', closedAt);
 
-    const totalCashSales = txData ? txData.reduce((acc, tx) => acc + Number(tx.amount), 0) : 0;
-    const finalBalance = Number(currentSession.initial_balance) + totalCashSales - (amortization || 0);
+    const txs = txData || [];
+    const totalCashSales = txs.filter(t => t.method === 'cash').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+    const totalPixSales = txs.filter(t => t.method === 'pix').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+    const totalDebitSales = txs.filter(t => t.method === 'debit').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+    const totalCreditSales = txs.filter(t => t.method === 'credit' || t.method === 'card').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+    const totalRevenue = totalCashSales + totalPixSales + totalDebitSales + totalCreditSales;
 
-    const { data: closedSession, error } = await supabase.from('cashier_sessions').update({
-      closed_at: new Date().toISOString(),
+    const initialBalance = Number(currentSession.initial_balance || 0);
+    const totalCashExpected = initialBalance + totalCashSales;
+    const finalBalance = totalCashExpected - (amortization || 0);
+
+    const updateBase: any = {
+      closed_at: closedAt,
       total_cash_sales: totalCashSales,
       amortization: amortization || 0,
       final_balance: finalBalance,
       status: 'closed'
-    }).eq('id', currentSession.id).select().single();
+    };
 
-    if (error) throw error;
-    return { success: true, session: closedSession };
+    let savedSession = null;
+    try {
+      const { data: closedSession, error } = await supabase.from('cashier_sessions').update({
+        ...updateBase,
+        total_pix_sales: totalPixSales,
+        total_debit_sales: totalDebitSales,
+        total_credit_sales: totalCreditSales,
+        total_revenue: totalRevenue
+      }).eq('id', currentSession.id).select().single();
+
+      if (!error && closedSession) {
+        savedSession = closedSession;
+      }
+    } catch {
+      // continua para fallback
+    }
+
+    if (!savedSession) {
+      const { data: fbSession, error: fbErr } = await supabase.from('cashier_sessions').update(updateBase).eq('id', currentSession.id).select().single();
+      if (fbErr) throw fbErr;
+      savedSession = fbSession;
+    }
+
+    return {
+      success: true,
+      session: {
+        ...savedSession,
+        initial_balance: initialBalance,
+        total_cash_sales: totalCashSales,
+        total_pix_sales: totalPixSales,
+        total_debit_sales: totalDebitSales,
+        total_credit_sales: totalCreditSales,
+        total_revenue: totalRevenue,
+        amortization: amortization || 0,
+        final_balance: finalBalance
+      }
+    };
   },
 
   // Auth & Employees

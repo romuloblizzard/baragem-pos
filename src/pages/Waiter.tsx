@@ -93,7 +93,7 @@ export default function Waiter() {
   const [includeServiceFee, setIncludeServiceFee] = useState(true);
   const [coverFee, setCoverFee] = useState(0);
   const [settings, setSettings] = useState<any>({});
-  const [splitEntries, setSplitEntries] = useState<Array<{ id: string; method: string; amount: number }>>([]);
+  const [splitEntries, setSplitEntries] = useState<Array<{ id: string; method: string; amount: number; tendered?: number; change?: number }>>([]);
   const [isProcessingSplit, setIsProcessingSplit] = useState(false);
   const [splitInputAmount, setSplitInputAmount] = useState('');
   const [splitPeopleCount, setSplitPeopleCount] = useState<string>('');
@@ -804,7 +804,9 @@ export default function Waiter() {
 
         const orderEntries = splitEntries.map(e => ({
           method: e.method,
-          amount: parseFloat((e.amount * orderProportion).toFixed(2))
+          amount: parseFloat((e.amount * orderProportion).toFixed(2)),
+          tendered: e.tendered ? parseFloat((e.tendered * orderProportion).toFixed(2)) : undefined,
+          change: e.change ? parseFloat((e.change * orderProportion).toFixed(2)) : undefined
         }));
         // Adjust last entry to correct rounding so sum equals orderRemaining (abate o que ja foi pago antes)
         const entrySum = orderEntries.reduce((s, e) => s + e.amount, 0);
@@ -816,7 +818,10 @@ export default function Waiter() {
         await api.paySplitOrder(order.id, validEntries);
       }
 
-      // Imprimir automaticamente no servidor (não abre caixa de diálogo no cliente)
+      const totalTroco = splitEntries.reduce((s: number, e: any) => s + (e.change || 0), 0);
+      if (totalTroco > 0.005) {
+        alert(`Conta fechada com sucesso!\n\n💰 DEVOLVER TROCO AO CLIENTE: R$ ${totalTroco.toFixed(2)}`);
+      }
 
       setIsPaymentModalOpen(false);
       setSplitEntries([]);
@@ -875,11 +880,15 @@ export default function Waiter() {
 
         const orderEntries = splitEntries.map(e => ({
           method: e.method,
-          amount: parseFloat((e.amount * proportion).toFixed(2))
+          amount: parseFloat((e.amount * proportion).toFixed(2)),
+          tendered: e.tendered ? parseFloat((e.tendered * proportion).toFixed(2)) : undefined,
+          change: e.change ? parseFloat((e.change * proportion).toFixed(2)) : undefined
         }));
 
         await api.payPartialOrder(order.id, orderEntries);
       }
+
+      const totalTroco = splitEntries.reduce((s: number, e: any) => s + (e.change || 0), 0);
 
       // Refresh orders so the modal shows the updated transactions and new total
       const updatedOrders = await Promise.all(ordersToPay.map(o => api.getOrder(o.pulseira)));
@@ -895,7 +904,11 @@ export default function Waiter() {
       setSplitInputAmount('');
       setSplitPeopleCount('');
       
-      alert('Pagamento parcial registrado com sucesso! A tela continuará aberta para adicionar mais pagamentos caso seja dividido.');
+      if (totalTroco > 0.005) {
+        alert(`Pagamento parcial registrado com sucesso!\n\n💰 DEVOLVER TROCO: R$ ${totalTroco.toFixed(2)}\n\nA comanda continua aberta.`);
+      } else {
+        alert('Pagamento parcial registrado com sucesso! A tela continuará aberta para adicionar mais pagamentos caso seja dividido.');
+      }
     } catch (err) {
       console.error(err);
       alert('Erro ao processar pagamento parcial. Tente novamente.');
@@ -2417,10 +2430,41 @@ export default function Waiter() {
                     alert('Por favor, digite o valor que foi pago (Restante: R$ ' + remaining.toFixed(2) + ') antes de escolher a forma de pagamento.');
                     return;
                   }
-                  const value = Math.min(amt, remaining);
-                  setSplitEntries((prev: any[]) => [...prev, { id: Date.now().toString(), method, amount: parseFloat(value.toFixed(2)) }]);
+
+                  let value = amt;
+                  let tendered: number | undefined = undefined;
+                  let change: number | undefined = undefined;
+
+                  if (method === 'cash') {
+                    if (amt > remaining) {
+                      value = remaining;
+                      tendered = amt;
+                      change = parseFloat((amt - remaining).toFixed(2));
+                    } else {
+                      value = amt;
+                      tendered = amt;
+                      change = 0;
+                    }
+                  } else {
+                    value = Math.min(amt, remaining);
+                  }
+
+                  setSplitEntries((prev: any[]) => [
+                    ...prev,
+                    {
+                      id: Date.now().toString(),
+                      method,
+                      amount: parseFloat(value.toFixed(2)),
+                      tendered,
+                      change
+                    }
+                  ]);
                   setSplitInputAmount('');
                 };
+
+                const inputAmt = parseFloat(splitInputAmount) || 0;
+                const previewTroco = inputAmt > remaining && remaining > 0.01 ? inputAmt - remaining : 0;
+                const totalTrocoAtual = splitEntries.reduce((s: number, e: any) => s + (e.change || 0), 0);
 
                 return (
                   <div className="space-y-3">
@@ -2467,20 +2511,65 @@ export default function Waiter() {
                       🖨️ Imprimir Comanda
                     </button>
 
-                    {/* Amount input */}
-                    <div className="flex items-center gap-2 bg-slate-800 border border-slate-700 rounded-xl px-4 py-3">
-                      <span className="text-slate-400 font-medium text-sm shrink-0">R$</span>
-                      <input
-                        type="number" min="0" step="0.01"
-                        value={splitInputAmount}
-                        onChange={e => setSplitInputAmount(e.target.value)}
-                        placeholder="0.00"
-                        className="flex-1 bg-transparent text-white text-lg font-bold outline-none min-w-0"
-                      />
-                      {splitInputAmount && (
-                        <button onClick={() => setSplitInputAmount('')} className="text-slate-500 hover:text-slate-300">
-                          <X size={16} />
-                        </button>
+                    {/* Amount input e Atalhos */}
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-2 bg-slate-800 border border-slate-700 rounded-xl px-4 py-3">
+                        <span className="text-slate-400 font-medium text-sm shrink-0">R$</span>
+                        <input
+                          type="number" min="0" step="0.01"
+                          value={splitInputAmount}
+                          onChange={e => setSplitInputAmount(e.target.value)}
+                          placeholder={remaining > 0 ? remaining.toFixed(2) : "0.00"}
+                          className="flex-1 bg-transparent text-white text-lg font-bold outline-none min-w-0"
+                        />
+                        {splitInputAmount && (
+                          <button onClick={() => setSplitInputAmount('')} className="text-slate-500 hover:text-slate-300">
+                            <X size={16} />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Sugestões rápidas de notas para agilizar */}
+                      {remaining > 0.01 && (
+                        <div className="flex flex-wrap gap-1.5 items-center">
+                          <span className="text-[10px] font-bold text-slate-500 uppercase mr-1">Atalhos:</span>
+                          <button
+                            type="button"
+                            onClick={() => setSplitInputAmount(remaining.toFixed(2))}
+                            className="text-xs px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors font-semibold"
+                          >
+                            Exato: R$ {remaining.toFixed(2)}
+                          </button>
+                          {[10, 20, 50, 100, 200]
+                            .filter(bill => bill > remaining)
+                            .slice(0, 3)
+                            .map(bill => (
+                              <button
+                                key={bill}
+                                type="button"
+                                onClick={() => setSplitInputAmount(bill.toString())}
+                                className="text-xs px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-emerald-900/40 font-bold transition-colors"
+                              >
+                                R$ {bill}
+                              </button>
+                            ))}
+                        </div>
+                      )}
+
+                      {/* Alerta de troco em tempo real */}
+                      {previewTroco > 0 && (
+                        <div className="p-2.5 bg-emerald-500/15 border border-emerald-500/40 rounded-xl flex items-center justify-between text-xs animate-in fade-in duration-150">
+                          <div className="flex items-center gap-2">
+                            <span className="text-lg">💰</span>
+                            <div>
+                              <span className="font-bold text-emerald-300 block">Troco Previsto em Dinheiro:</span>
+                              <span className="text-slate-400 text-[11px]">Recebe nota de R$ {inputAmt.toFixed(2)}</span>
+                            </div>
+                          </div>
+                          <span className="text-base font-black text-emerald-400 font-mono">
+                            R$ {previewTroco.toFixed(2)}
+                          </span>
+                        </div>
                       )}
                     </div>
 
@@ -2503,13 +2592,38 @@ export default function Waiter() {
                       <div className="space-y-1.5">
                         {splitEntries.map((e: any) => (
                           <div key={e.id} className={`flex items-center gap-2 px-3 py-2 rounded-xl border ${methodBadge[e.method]}`}>
-                            <span className="flex-1 text-sm font-medium">{methodLabels[e.method]}</span>
+                            <div className="flex-1 min-w-0">
+                              <span className="text-sm font-medium">{methodLabels[e.method]}</span>
+                              {e.method === 'cash' && e.tendered && e.tendered > e.amount && (
+                                <div className="text-xs text-emerald-300 font-semibold flex items-center gap-1.5 mt-0.5">
+                                  <span>💵 Recebeu: R$ {Number(e.tendered).toFixed(2)}</span>
+                                  <span>•</span>
+                                  <span className="text-amber-300 font-bold">Troco: R$ {Number(e.change || 0).toFixed(2)}</span>
+                                </div>
+                              )}
+                            </div>
                             <span className="font-bold text-sm">R$ {e.amount.toFixed(2)}</span>
                             <button onClick={() => setSplitEntries((prev: any[]) => prev.filter((x: any) => x.id !== e.id))} className="opacity-60 hover:opacity-100 transition-opacity ml-1">
                               <X size={14} />
                             </button>
                           </div>
                         ))}
+                      </div>
+                    )}
+
+                    {/* Banner de Troco Geral a Devolver */}
+                    {totalTrocoAtual > 0.005 && (
+                      <div className="p-3 bg-amber-500/20 border-2 border-amber-500/50 rounded-xl flex items-center justify-between text-amber-300">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xl">💰</span>
+                          <div>
+                            <span className="font-bold text-sm block">DEVOLVER TROCO:</span>
+                            <span className="text-xs text-amber-400/80">Retire da gaveta do caixa</span>
+                          </div>
+                        </div>
+                        <span className="text-xl font-black text-amber-300 font-mono">
+                          R$ {totalTrocoAtual.toFixed(2)}
+                        </span>
                       </div>
                     )}
 
