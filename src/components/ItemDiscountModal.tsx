@@ -35,6 +35,8 @@ export function ItemDiscountModal({ item, orderId, authorizedBy, onClose, onSucc
     const d = parseFloat(val.replace(',', '.'));
     if (isNaN(d) || d < 0) {
       setNewTotalInput(currentTotal.toFixed(2));
+    } else if (d > currentTotal) {
+      setNewTotalInput('0.00');
     } else {
       const nt = Math.max(0, parseFloat((currentTotal - d).toFixed(2)));
       setNewTotalInput(nt.toFixed(2));
@@ -52,8 +54,10 @@ export function ItemDiscountModal({ item, orderId, authorizedBy, onClose, onSucc
     }
   };
 
+  const parsedDiscountInput = parseFloat(discountInput.replace(',', '.'));
+  const discountExceedsTotal = !isNaN(parsedDiscountInput) && parsedDiscountInput > currentTotal + 0.005;
   const parsedNewTotal = parseFloat(newTotalInput.replace(',', '.'));
-  const isValid = !isNaN(parsedNewTotal) && parsedNewTotal >= 0 && parsedNewTotal < currentTotal - 0.005;
+  const isValid = !discountExceedsTotal && !isNaN(parsedNewTotal) && parsedNewTotal >= 0 && parsedNewTotal < currentTotal - 0.005;
   const discountApplied = isValid ? parseFloat((currentTotal - parsedNewTotal).toFixed(2)) : 0;
   const isBelowCost = isValid && totalCost > 0 && parsedNewTotal < totalCost;
 

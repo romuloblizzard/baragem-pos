@@ -125,13 +125,17 @@ export default function PrintQueue() {
       setPreviewError('Digite o número da pulseira/comanda (ex: 2819).');
       return;
     }
+    const digits = p.replace(/\D/g, '');
+    const p4 = digits ? digits.padStart(4, '0') : p;
+    const p3 = digits ? digits.padStart(3, '0') : p;
+    const orFilters = Array.from(new Set([p, p4, p3])).filter(Boolean).map(v => `pulseira.eq.${v}`).join(',');
     setPreviewLoading(true);
     setPreviewError('');
     try {
       const { data: ordersFound, error } = await supabase
         .from('orders')
         .select('*, items:order_items(*, products(name, parent_id, parent:parent_id(name)), modifiers:order_item_modifiers(product:products(name)))')
-        .eq('pulseira', p)
+        .or(orFilters)
         .order('created_at', { ascending: false })
         .limit(5);
       if (error) throw error;
@@ -210,9 +214,10 @@ export default function PrintQueue() {
   };
 
   useEffect(() => {
-    // Busca itens pendentes a cada 3 segundos
+    // Busca itens pendentes a cada 3 segundos (trava IMEDIATA antes do 1º await + claim-first atômico)
     const interval = setInterval(async () => {
       if (isPrintingRef.current || previewActiveRef.current) return;
+      isPrintingRef.current = true;
       try {
         // 1. Verifica se há COMPROVANTES pendentes (comandas pagas)
         const { data: receiptData, error: receiptError } = await supabase
@@ -227,18 +232,26 @@ export default function PrintQueue() {
 
         if (receiptData && receiptData.length > 0) {
           const order = receiptData[0];
+          // Claim atômico ANTES de imprimir (evita duplicidade e loop infinito se a rede oscilar após window.print)
+          const { data: claimed, error: claimErr } = await supabase
+            .from('orders')
+            .update({ receipt_printed: true })
+            .eq('id', order.id)
+            .eq('receipt_printed', false)
+            .select('id');
+          if (claimErr) throw claimErr;
+          if (!claimed || claimed.length === 0) return;
+
           const [swaps, itemDiscounts, refunds, txRes] = await Promise.all([
             api.getOrderSwaps(order.id),
             api.getOrderItemDiscounts(order.id),
             api.getOrderRefunds(order.id),
             supabase.from('transactions').select('*').eq('order_id', order.id).order('created_at', { ascending: true })
           ]);
-          isPrintingRef.current = true;
           setIsPrinting(true);
           setStatus(`Imprimindo Comprovante: Pulseira ${order.pulseira}...`);
           addLog(`🧾 Novo comprovante: Pulseira ${order.pulseira}`, 'info');
 
-          // Dispara impressão
           await printItem({
             type: 'receipt',
             data: {
@@ -251,20 +264,9 @@ export default function PrintQueue() {
             }
           });
 
-          // Marca como impresso no banco
-          const { error: updateError } = await supabase
-            .from('orders')
-            .update({ receipt_printed: true })
-            .eq('id', order.id);
-
-          if (updateError) throw updateError;
-
           setTotalPrinted(prev => prev + 1);
           addLog(`✅ Comprovante #${order.id} impresso com sucesso!`, 'success');
           setStatus('Monitorando novos pedidos...');
-          
-          isPrintingRef.current = false;
-          setIsPrinting(false);
           return;
         }
 
@@ -280,18 +282,25 @@ export default function PrintQueue() {
 
         if (confData && confData.length > 0) {
           const order = confData[0];
+          const { data: claimed, error: claimErr } = await supabase
+            .from('orders')
+            .update({ conference_print_requested: false })
+            .eq('id', order.id)
+            .eq('conference_print_requested', true)
+            .select('id');
+          if (claimErr) throw claimErr;
+          if (!claimed || claimed.length === 0) return;
+
           const [swaps, itemDiscounts, refunds, txRes] = await Promise.all([
             api.getOrderSwaps(order.id),
             api.getOrderItemDiscounts(order.id),
             api.getOrderRefunds(order.id),
             supabase.from('transactions').select('*').eq('order_id', order.id).order('created_at', { ascending: true })
           ]);
-          isPrintingRef.current = true;
           setIsPrinting(true);
           setStatus(`Imprimindo Conferência: Pulseira ${order.pulseira}...`);
           addLog(`📄 Conferência solicitada: Pulseira ${order.pulseira}`, 'info');
 
-          // Dispara impressão da conferência
           await printItem({
             type: 'conference',
             data: {
@@ -304,20 +313,9 @@ export default function PrintQueue() {
             }
           });
 
-          // Reseta o campo no banco para não reimprimir
-          const { error: confUpdateError } = await supabase
-            .from('orders')
-            .update({ conference_print_requested: false })
-            .eq('id', order.id);
-
-          if (confUpdateError) throw confUpdateError;
-
           setTotalPrinted(prev => prev + 1);
           addLog(`✅ Conferência #${order.id} impressa com sucesso!`, 'success');
           setStatus('Monitorando novos pedidos...');
-          
-          isPrintingRef.current = false;
-          setIsPrinting(false);
           return;
         }
 
@@ -325,7 +323,8 @@ export default function PrintQueue() {
         const cancelQueue = await api.getPrintCancelQueue();
         if (cancelQueue && cancelQueue.length > 0) {
           const cancelItem = cancelQueue[0];
-          isPrintingRef.current = true;
+          // Remove da fila ANTES de imprimir para evitar loop infinito
+          await api.removePrintCancelItem(cancelItem.id);
           setIsPrinting(true);
           setStatus(`Imprimindo CANCELAMENTO (Troca): ${cancelItem.old_product_name} (Pulseira ${cancelItem.pulseira})...`);
           addLog(`🚫 Aviso de Cancelamento (Troca): ${parseFloat(cancelItem.old_quantity)}x ${cancelItem.old_product_name} - Pulseira ${cancelItem.pulseira}`, 'info');
@@ -338,13 +337,9 @@ export default function PrintQueue() {
             }
           });
 
-          await api.removePrintCancelItem(cancelItem.id);
           setTotalPrinted(prev => prev + 1);
           addLog(`✅ Aviso de cancelamento #${cancelItem.order_id} impresso!`, 'success');
           setStatus('Monitorando novos pedidos...');
-
-          isPrintingRef.current = false;
-          setIsPrinting(false);
           return;
         }
 
@@ -358,7 +353,7 @@ export default function PrintQueue() {
             created_at, 
             attendant_name,
             products(name, categories(name), parent_id, parent:parent_id(name)),
-            orders(pulseira, customer_name),
+            orders(pulseira, customer_name, status),
             modifiers:order_item_modifiers(product:products(name))
           `)
           .eq('printed', false)
@@ -369,12 +364,28 @@ export default function PrintQueue() {
 
         if (data && data.length > 0) {
           const item = data[0];
-          isPrintingRef.current = true;
+          // Claim atômico ANTES de imprimir
+          const { data: claimed, error: claimErr } = await supabase
+            .from('order_items')
+            .update({ printed: true })
+            .eq('id', item.id)
+            .eq('printed', false)
+            .select('id');
+          if (claimErr) throw claimErr;
+          if (!claimed || claimed.length === 0) return;
+
+          // Se o item já foi estornado ou a comanda foi cancelada, não imprime na cozinha!
+          const isEstornado = String(item.attendant_name || '').toLowerCase().includes('estorno');
+          const orderCancelled = (item.orders as any)?.status === 'cancelled';
+          if (isEstornado || orderCancelled) {
+            addLog(`⏭️ Ticket #${item.id} ignorado (item estornado ou comanda cancelada).`, 'info');
+            return;
+          }
+
           setIsPrinting(true);
           setStatus(`Imprimindo: ${parseFloat(item.quantity)}x ${(item.products as any)?.name} (Pulseira ${(item.orders as any)?.pulseira})...`);
           addLog(`📋 Novo ticket: ${parseFloat(item.quantity)}x ${(item.products as any)?.name} - Pulseira ${(item.orders as any)?.pulseira}`, 'info');
 
-          // Dispara impressão
           await printItem({
             type: 'ticket',
             data: {
@@ -382,14 +393,6 @@ export default function PrintQueue() {
               printSettings: { ...printSettingsRef.current }
             }
           });
-
-          // Marca como impresso no banco
-          const { error: updateError } = await supabase
-            .from('order_items')
-            .update({ printed: true })
-            .eq('id', item.id);
-
-          if (updateError) throw updateError;
 
           setTotalPrinted(prev => prev + 1);
           addLog(`✅ Ticket #${item.id} impresso com sucesso!`, 'success');
@@ -690,11 +693,11 @@ export default function PrintQueue() {
 
           <div style={{ borderTop: '1px dashed #000', marginTop: '6px', paddingTop: '5px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', fontWeight: 'bold' }}>
-              <span>{totals.txList.length > 0 ? 'FALTA PAGAR (sem 10%)' : 'TOTAL (sem 10%)'}</span>
+              <span>{totals.txList.length > 0 ? `FALTA PAGAR (sem ${totals.servicePct}%)` : `TOTAL (sem ${totals.servicePct}%)`}</span>
               <span>{fmtBRL(totals.remainingNoFee)}</span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13.5px', fontWeight: 'bold', marginTop: '2px' }}>
-              <span>{totals.txList.length > 0 ? 'FALTA PAGAR (com 10%)' : 'TOTAL (com 10%)'}</span>
+              <span>{totals.txList.length > 0 ? `FALTA PAGAR (com ${totals.servicePct}%)` : `TOTAL (com ${totals.servicePct}%)`}</span>
               <span>{fmtBRL(totals.remainingWithFee)}</span>
             </div>
           </div>

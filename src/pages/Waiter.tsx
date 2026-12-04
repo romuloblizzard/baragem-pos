@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api } from '../services/api';
 import { Link } from 'react-router-dom';
 import { CashierModals, ClosedCashierReceiptBanner } from '../components/CashierModals';
@@ -130,7 +130,7 @@ export default function Waiter() {
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
   const [cashierOrderCount, setCashierOrderCount] = useState<number>(0);
   const [isEmployeeListOpen, setIsEmployeeListOpen] = useState(false);
-  const [cashierGate, setCashierGate] = useState<{ checked: boolean; isOpen: boolean; data: any }>({ checked: false, isOpen: true, data: null });
+  const [cashierGate, setCashierGate] = useState<{ checked: boolean; isOpen: boolean; data: any }>({ checked: false, isOpen: false, data: null });
   const [activeCashierModal, setActiveCashierModal] = useState<'open' | 'sangria' | 'close' | null>(null);
   const [lastClosedSession, setLastClosedSession] = useState<any>(null);
 
@@ -139,7 +139,8 @@ export default function Waiter() {
       const res = await api.getCashierStatus();
       setCashierGate({ checked: true, isOpen: res?.status === 'open', data: res });
     } catch {
-      setCashierGate(prev => ({ ...prev, checked: true }));
+      // Fail-closed: se não conseguiu confirmar o caixa no servidor, mantém bloqueado por segurança
+      setCashierGate(prev => ({ ...prev, checked: true, isOpen: false }));
     }
   };
 
@@ -376,7 +377,10 @@ export default function Waiter() {
     }
 
     const qty = Number(itemToSwap.quantity || 1);
+    const existingDisc = (currentOrder.item_discounts || []).find((d: any) => d.item_id === itemToSwap.id);
     const oldPrice = Number(itemToSwap.price_at_time || 0) * qty;
+    // Para a trava anti-fraude, usa o maior entre o preço atual e o preço cheio original (antes de desconto de gerente)
+    const oldPriceForSecurity = existingDisc ? Math.max(oldPrice, Number(existingDisc.original_total || 0)) : oldPrice;
     const newPrice = Number(newProduct.price || 0) * qty;
     const diff = newPrice - oldPrice;
     const diffText = Math.abs(diff) < 0.01
@@ -401,8 +405,8 @@ export default function Waiter() {
       const limitVal = parseFloat(cfg?.swap_manager_limit ?? '200');
       const swapLimit = isNaN(limitVal) ? 200 : limitVal;
       const blockDowngrade = (cfg?.swap_block_downgrade ?? 'true') === 'true';
-      const maxVal = Math.max(oldPrice, newPrice);
-      const isDowngrade = newPrice < oldPrice - 0.01;
+      const maxVal = Math.max(oldPriceForSecurity, newPrice);
+      const isDowngrade = newPrice < oldPriceForSecurity - 0.01;
 
       let reasonRequireManager = '';
       if (swapLimit > 0 && maxVal >= swapLimit) {
@@ -489,15 +493,15 @@ export default function Waiter() {
           customerName = newCustomer.name;
           customerPhone = newCustomer.phone;
         } catch (err: any) {
-          // If document already exists, fetch the existing customer instead of failing
-          if (err.message === 'Documento já cadastrado' && customerForm.document) {
-            const existing = await api.searchCustomers(customerForm.document);
+          // If customer already exists, fetch existing customer instead of failing
+          if (err.message?.includes('já cadastrad') && (customerForm.phone || customerForm.name)) {
+            const existing = await api.searchCustomers(customerForm.phone || customerForm.name);
             if (existing.length > 0) {
               customerId = existing[0].id;
               customerName = existing[0].name;
               customerPhone = existing[0].phone;
             } else {
-              throw err; // Re-throw if something really weird happened
+              throw err;
             }
           } else {
             throw err;
@@ -509,7 +513,7 @@ export default function Waiter() {
         ? `${customerForm.nickname} - ${customerName}`
         : customerName;
 
-      const res = await api.createOrder({
+      await api.createOrder({
         pulseira: finalPulseira,
         customer_name: displayCustomerName,
         customer_phone: customerPhone,
@@ -526,6 +530,9 @@ export default function Waiter() {
       setIdentifiedCustomer(null);
       alert('Comanda vinculada com sucesso!');
 
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao vincular comanda. Verifique se a pulseira já está aberta.');
+      console.error(err);
     } finally {
       setIsLoading(false);
     }
@@ -599,8 +606,9 @@ export default function Waiter() {
   const handleCustomerSearch = async (field: string, value: string) => {
     setCustomerForm(prev => ({ ...prev, [field]: value }));
 
-    // Search if phone has enough characters (10 or 11)
+    // Search if phone has enough characters (10 or 11) e ainda não há cliente selecionado por nome
     if (field === 'phone' && value.replace(/\D/g, '').length >= 10) {
+      if (identifiedCustomer) return; // Mantém o cliente selecionado ao ajustar o telefone, evitando duplicar cadastro
       setIsSearchingCustomer(true);
       try {
         const results = await api.searchCustomers(value);
@@ -612,16 +620,13 @@ export default function Waiter() {
             nickname: customer.nickname || '',
             phone: customer.phone || ''
           });
-        } else {
-          setIdentifiedCustomer(null);
         }
       } catch (err) {
         console.error(err);
       } finally {
         setIsSearchingCustomer(false);
       }
-    } else {
-      // If the user erased the field, wipe the identified customer so it doesn't stay linked
+    } else if (field === 'phone' && !value.trim() && !customerForm.name.trim()) {
       setIdentifiedCustomer(null);
     }
   };
@@ -838,7 +843,7 @@ export default function Waiter() {
       // Finalize combo
       const allSelections = Object.values(newStepSelections).flat();
       
-      // 1. Custo dos ingredientes base (ex: 1 garrafa de Whisky, R$ 100/120)
+      // 1. Custo dos ingredientes base (se for composition sem ingredientes base, custo vem só dos modificadores — evita duplicar!)
       const baseProductCost = wizardProduct.ingredients && wizardProduct.ingredients.length > 0
         ? wizardProduct.ingredients.reduce((sum: number, ing: any) => {
             let actualQty = ing.quantity || 0;
@@ -847,7 +852,7 @@ export default function Waiter() {
             if ((vol > 1 && actualQty >= 10 && (ingUnit === 'ml' || ingUnit === 'g' || ingUnit === 'l')) || (vol >= 200 && actualQty >= 50)) actualQty = actualQty / vol;
             return sum + ((ing.ingredient_cost || 0) * actualQty);
           }, 0)
-        : (wizardProduct.cost_price || 0);
+        : (wizardProduct.type === 'composition' ? 0 : (wizardProduct.cost_price || 0));
 
       // 2. Custo real dos modificadores escolhidos pelo garçom (ex: 4 gelos + 4 red bulls)
       const modifiersCostTotal = allSelections.reduce((sum: number, sel: any) => sum + (sel.cost_at_time || 0), 0);
@@ -868,7 +873,8 @@ export default function Waiter() {
           product_name: p?.name || 'Item',
           price_at_time: extraPrice,
           cost_at_time: sel.cost_at_time || 0,
-          quantity: sel.quantity || 1
+          quantity: sel.quantity || 1,
+          count: sel.count || 1
         };
       });
 
@@ -964,10 +970,12 @@ export default function Waiter() {
   };
 
   const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
+  const isSubmittingOrderRef = useRef(false);
   const [showCartConfirmModal, setShowCartConfirmModal] = useState(false);
 
   const submitOrder = async () => {
-    if (!currentOrder || isSubmittingOrder || cart.length === 0) return;
+    if (!currentOrder || isSubmittingOrderRef.current || isSubmittingOrder || cart.length === 0) return;
+    isSubmittingOrderRef.current = true;
     setIsSubmittingOrder(true);
     try {
       const itemsToInsert = cart.map(item => {
@@ -997,10 +1005,11 @@ export default function Waiter() {
       const prods = await api.getProducts();
       setProducts(prods);
       alert('Pedido enviado!');
-    } catch (err) {
-      alert('Erro ao enviar pedido');
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao enviar pedido');
       console.error(err);
     } finally {
+      isSubmittingOrderRef.current = false;
       setIsSubmittingOrder(false);
     }
   };
@@ -1062,8 +1071,9 @@ export default function Waiter() {
     const totalAlreadyPaid = parseFloat(ordersToPay.reduce((acc, order) => {
       return acc + (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
     }, 0).toFixed(2));
+    const grossTotal = parseFloat(ordersToPay.reduce((acc, order) => acc + getWaiterOrderGross(order), 0).toFixed(2));
     const totalRemaining = Math.max(0, parseFloat((finalTotal - totalAlreadyPaid).toFixed(2)));
-    const alreadyFullyPaid = totalRemaining <= 0.01 && totalAlreadyPaid > 0;
+    const alreadyFullyPaid = totalRemaining <= 0.01 && (totalAlreadyPaid > 0 || grossTotal > 0);
 
     if (splitEntries.length === 0 && !alreadyFullyPaid) return;
 
@@ -1267,13 +1277,23 @@ export default function Waiter() {
     }
   };
 
-  const openPaymentModal = () => {
-    if (currentOrder) {
-      setOrdersToPay([currentOrder]);
+  const openPaymentModal = async () => {
+    if (!currentOrder) return;
+    setIsLoading(true);
+    try {
+      // Recarrega a comanda do banco antes de abrir o pagamento para não deixar de fora itens recém-lançados por outro garçom
+      const freshOrder = await api.getOrder(currentOrder.pulseira || pulseira);
+      setCurrentOrder(freshOrder);
+      setOrdersToPay([freshOrder]);
       setIncludeServiceFee(true);
-      setCoverFee(0);
+      const defaultCover = parseFloat(settings?.cover_fee || '0');
+      setCoverFee(isNaN(defaultCover) || defaultCover < 0 ? 0 : defaultCover);
       setSplitPeopleCount('');
       setIsPaymentModalOpen(true);
+    } catch (err: any) {
+      alert(err?.message || 'Não foi possível carregar os dados atualizados desta comanda (talvez já tenha sido fechada).');
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -1821,22 +1841,97 @@ export default function Waiter() {
             loadOpenOrders();
           }}
         />
+
+        {/* Refund Modal também disponível diretamente na tela Home */}
+        {isRefundModalOpen && refundOrderDetails && (
+          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-[100] p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl shadow-2xl flex flex-col max-h-[90vh]">
+              <div className="flex justify-between items-start p-6 border-b border-slate-800">
+                <div>
+                  <h3 className="text-xl font-bold text-white flex items-center gap-2">
+                    <Minus size={24} className="text-red-400" />
+                    Estorno de Itens
+                  </h3>
+                  <p className="text-sm text-slate-400 mt-1">
+                    Comanda #{refundOrderDetails.pulseira} {refundOrderDetails.customer_name ? `- ${refundOrderDetails.customer_name}` : ''}
+                  </p>
+                </div>
+                <button onClick={() => { setIsRefundModalOpen(false); setRefundOrderDetails(null); }} className="text-slate-400 hover:text-white">
+                  <X size={24} />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                {(!refundOrderDetails.items || refundOrderDetails.items.length === 0) && (!refundOrderDetails.refunds || refundOrderDetails.refunds.length === 0) && (
+                  <p className="text-center text-slate-500 py-8">Nenhum item nesta comanda.</p>
+                )}
+                {refundOrderDetails.items?.map((item: any) => {
+                  const isRefunded = item.price_at_time === 0 && item.attendant_name?.includes('Estorno');
+                  return (
+                    <div key={item.id} className={`flex items-center justify-between p-3 rounded-xl border ${isRefunded ? 'bg-red-950/20 border-red-900/30 opacity-70' : 'bg-slate-800/40 border-slate-700/50'}`}>
+                      <div>
+                        <p className={`font-bold ${isRefunded ? 'text-red-400 line-through' : 'text-slate-200'}`}>
+                          {item.quantity}x {item.products?.name || item.product_name}
+                        </p>
+                        <p className="text-xs text-slate-400">
+                          {item.attendant_name ? `Lançado por: ${item.attendant_name}` : 'Lançado pelo sistema'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-4">
+                        <span className={`font-mono font-bold ${isRefunded ? 'text-slate-500' : 'text-emerald-400'}`}>
+                          R$ {(item.quantity * item.price_at_time).toFixed(2)}
+                        </span>
+                        {!isRefunded ? (
+                          <button
+                            onClick={() => handleRefundItem(item.id, item.products?.name || item.product_name)}
+                            className="bg-red-500/20 hover:bg-red-500/40 text-red-400 px-3 py-1.5 rounded-lg text-sm font-bold transition-colors flex items-center gap-1"
+                          >
+                            <Minus size={14} /> Estornar
+                          </button>
+                        ) : (
+                          <span className="text-red-400 text-xs font-bold uppercase px-2 py-1 bg-red-500/10 rounded-md">
+                            Estornado
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {(refundOrderDetails.refunds || []).map((rf: any) => (
+                  <div key={`home-rf-${rf.id}`} className="flex items-center justify-between p-3 rounded-xl border bg-red-950/20 border-red-900/30 opacity-75">
+                    <div>
+                      <p className="font-bold text-red-400 line-through">
+                        {rf.quantity}x {rf.product_name}{rf.parent_name ? ` (${rf.parent_name})` : ''}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        Lançado por: {rf.original_attendant || 'Sistema'} · Estornado por: {rf.refunded_by || 'Equipe'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="font-mono font-bold text-slate-500 line-through">
+                        R$ {Number(rf.original_total || 0).toFixed(2)}
+                      </span>
+                      <span className="text-red-300 text-[11px] font-bold uppercase px-2 py-1 bg-red-500/15 rounded-md">
+                        {rf.returned_to_stock ? 'Estornado · Dev. Estoque' : 'Estornado'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
 
   const total = cart.reduce((acc, item) => acc + (item.price * item.quantity), 0);
   
-  // Refined total calculations including historical logic and new discounts
+  // Refined total calculations including historical logic and new discounts (cap=0 significa sem teto!)
   const subtotalConsumido = currentOrder?.items?.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0) || 0;
-  
-  // Discount Calculation logic
   const discount_percentage = currentOrder?.discount_percentage || 0;
   const discount_cap = currentOrder?.discount_cap || 0;
-  
-  // Applied Discount: min(subtotal, cap) * (percentage / 100)
-  const applied_discount = Math.min(subtotalConsumido, discount_cap) * (discount_percentage / 100);
-  const currentTotal = subtotalConsumido - applied_discount;
+  const applied_discount = currentOrder ? getWaiterOrderDiscount(currentOrder) : 0;
+  const currentTotal = Math.max(0, subtotalConsumido - applied_discount);
 
   const getCategoryColor = (name: string, isSelected: boolean) => {
     if (!name) return isSelected ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-400';
@@ -1875,22 +1970,22 @@ export default function Waiter() {
                 autoFocus
                 onChange={(e) => setEditPulseiraValue(e.target.value.replace(/\D/g, '').slice(0, 4))}
                 className="w-24 bg-slate-800 border-2 border-amber-500 rounded-lg px-2 py-1 text-white font-mono text-center text-lg tracking-widest outline-none"
-                onKeyDown={(e) => {
+                onKeyDown={async (e) => {
                   if (e.key === 'Enter') {
                     const novo = editPulseiraValue.padStart(4, '0');
                     if (!novo || novo === '0000') return;
                     setIsEditingPulseira(false);
-                    handleEnterOrder(novo);
+                    await handleUpdatePulseira(novo);
                   }
                   if (e.key === 'Escape') setIsEditingPulseira(false);
                 }}
               />
               <button
-                onClick={() => {
+                onClick={async () => {
                   const novo = editPulseiraValue.padStart(4, '0');
                   if (!novo || novo === '0000') { setIsEditingPulseira(false); return; }
                   setIsEditingPulseira(false);
-                  handleEnterOrder(novo);
+                  await handleUpdatePulseira(novo);
                 }}
                 className="p-1 bg-amber-600 hover:bg-amber-500 rounded-lg text-white"
                 title="Confirmar"
@@ -2814,11 +2909,7 @@ export default function Waiter() {
                 </div>
 
                 {(() => {
-                  const totalDiscount = ordersToPay.reduce((acc, order) => {
-                    const sub = order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0);
-                    const disc = Math.min(sub, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100);
-                    return acc + disc;
-                  }, 0);
+                  const totalDiscount = ordersToPay.reduce((acc, order) => acc + getWaiterOrderDiscount(order), 0);
 
                   if (totalDiscount <= 0) return null;
 
@@ -2895,7 +2986,7 @@ export default function Waiter() {
                 const totalPaid = parseFloat(splitEntries.reduce((s: number, e: any) => s + e.amount, 0).toFixed(2));
                 const balanceBeforeCurrentEntries = Math.max(0, parseFloat((finalTotal - alreadyPaid).toFixed(2)));
                 const remaining = Math.max(0, parseFloat((balanceBeforeCurrentEntries - totalPaid).toFixed(2)));
-                const alreadyFullyPaidByPartials = balanceBeforeCurrentEntries <= 0.01 && alreadyPaid > 0;
+                const alreadyFullyPaidByPartials = balanceBeforeCurrentEntries <= 0.01 && (alreadyPaid > 0 || consumption > 0);
 
                 const methodLabels: Record<string, string> = { cash: '💵 Dinheiro', debit: '💳 Débito', credit: '💳 Crédito', pix: '💠 PIX' };
                 const methodColors: Record<string, string> = {
@@ -3413,8 +3504,11 @@ export default function Waiter() {
                 );
               })()}
 
-              {/* Encerrar sem cobranca - so aparece se total = R$0 */}
-              {ordersToPay.length > 0 && ordersToPay.every((o: any) => (o.items || []).reduce((s: number, i: any) => s + (i.price_at_time * i.quantity), 0) === 0) && (
+              {/* Encerrar sem cobranca - so aparece se bruto = R$0 E não há nenhum pagamento parcial recebido */}
+              {ordersToPay.length > 0
+                && ordersToPay.every((o: any) => (o.items || []).reduce((s: number, i: any) => s + (i.price_at_time * i.quantity), 0) === 0)
+                && ordersToPay.reduce((acc: number, o: any) => acc + (o.transactions || []).reduce((s: number, t: any) => s + Number(t.amount || 0), 0), 0) <= 0.01
+                && (
                 <button
                   onClick={async () => {
                     if (!currentOrder) return;
@@ -3538,15 +3632,19 @@ export default function Waiter() {
                               </span>
                             </div>
                           ))}
-                          <div className={`flex justify-between items-center p-3 rounded-lg border ${isRecent ? 'bg-blue-500/5 border-blue-500/20' : 'bg-slate-800/30 border-slate-800/50'}`}>
+                          <div className={`flex justify-between items-center p-3 rounded-lg border ${String(item.attendant_name || '').toLowerCase().includes('estorno') ? 'bg-red-950/20 border-red-900/30 opacity-70' : isRecent ? 'bg-blue-500/5 border-blue-500/20' : 'bg-slate-800/30 border-slate-800/50'}`}>
                             {(() => {
-                              const disc = (currentOrder.item_discounts || []).find((d: any) => d.item_id === item.id);
+                              const isRefundedItem = String(item.attendant_name || '').toLowerCase().includes('estorno');
+                              const disc = !isRefundedItem ? (currentOrder.item_discounts || []).find((d: any) => d.item_id === item.id) : null;
                               const itemTotalNow = (item.quantity || 0) * (item.price_at_time || 0);
                               return (
                                 <>
                                   <div className="min-w-0 pr-2">
-                                    <p className="font-medium text-slate-200">{item.product_name}{att}</p>
+                                    <p className={`font-medium ${isRefundedItem ? 'text-red-400 line-through' : 'text-slate-200'}`}>{item.product_name}{att}</p>
                                     <p className="text-xs text-slate-500">{item.quantity}x R$ {item.price_at_time?.toFixed(2)}</p>
+                                    {isRefundedItem && (
+                                      <p className="text-[10px] text-red-400 font-semibold mt-0.5">[ESTORNADO]</p>
+                                    )}
                                     {disc && (
                                       <p className="text-[10px] text-amber-400 font-semibold mt-0.5">
                                         🏷️ Desc. Gerente: -R$ {Number(disc.discount_amount || 0).toFixed(2).replace('.', ',')} • Aut.: {disc.authorized_by}
@@ -3562,7 +3660,7 @@ export default function Waiter() {
                                         ))}
                                       </div>
                                     )}
-                                    {isRecent && <span className="text-xs text-blue-400">recente</span>}
+                                    {isRecent && !isRefundedItem && <span className="text-xs text-blue-400">recente</span>}
                                   </div>
                                   <div className="flex flex-col items-end gap-1 shrink-0">
                                     <div className="text-right">
@@ -3571,29 +3669,31 @@ export default function Waiter() {
                                           R$ {Number(disc.original_total || 0).toFixed(2).replace('.', ',')}
                                         </span>
                                       )}
-                                      <p className={`font-bold font-mono ${disc ? 'text-emerald-400' : 'text-slate-300'}`}>
+                                      <p className={`font-bold font-mono ${isRefundedItem ? 'text-red-400' : disc ? 'text-emerald-400' : 'text-slate-300'}`}>
                                         R$ {itemTotalNow.toFixed(2).replace('.', ',')}
                                       </p>
                                     </div>
-                                    <div className="flex items-center gap-1">
-                                      {Number(item.price_at_time || 0) > 0 && (
-                                        <button
-                                          onClick={() => handleOpenItemDiscount(item)}
-                                          className="px-2 py-1 bg-amber-500/15 text-amber-300 hover:bg-amber-500 text-[11px] font-bold hover:text-slate-950 rounded transition-colors"
-                                          title="Aplicar desconto neste item (Somente Gerente)"
-                                        >
-                                          🏷️ Desc.
-                                        </button>
-                                      )}
-                                      {isRecent && (
-                                        <button
-                                          onClick={() => { setSwapSearchTerm(''); setItemToSwap(item); }}
-                                          className="px-2 py-1 bg-blue-500/20 text-blue-400 hover:bg-blue-500 text-[11px] font-bold hover:text-white rounded transition-colors"
-                                        >
-                                          🔄 Trocar
-                                        </button>
-                                      )}
-                                    </div>
+                                    {!isRefundedItem && (
+                                      <div className="flex items-center gap-1">
+                                        {Number(item.price_at_time || 0) > 0 && (
+                                          <button
+                                            onClick={() => handleOpenItemDiscount(item)}
+                                            className="px-2 py-1 bg-amber-500/15 text-amber-300 hover:bg-amber-500 text-[11px] font-bold hover:text-slate-950 rounded transition-colors"
+                                            title="Aplicar desconto neste item (Somente Gerente)"
+                                          >
+                                            🏷️ Desc.
+                                          </button>
+                                        )}
+                                        {isRecent && (
+                                          <button
+                                            onClick={() => { setSwapSearchTerm(''); setItemToSwap(item); }}
+                                            className="px-2 py-1 bg-blue-500/20 text-blue-400 hover:bg-blue-500 text-[11px] font-bold hover:text-white rounded transition-colors"
+                                          >
+                                            🔄 Trocar
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
                                 </>
                               );
@@ -3671,15 +3771,14 @@ export default function Waiter() {
                   }}
                 />
                 <button
-                  onClick={() => {
+                  onClick={async () => {
                     const el = document.getElementById('fix-pulseira-correction-input') as HTMLInputElement;
                     const novo = (el?.value || '').replace(/\D/g, '').padStart(4, '0');
                     if (!novo || novo === '0000') { alert('Digite um número válido.'); return; }
                     if (novo === pulseira) { alert('O número é o mesmo. Não há o que corrigir.'); return; }
-                    if (!window.confirm(`Confirma a correção?\n\nDe: #${pulseira}\nPara: #${novo}\n\nA comanda será recarregada com o novo número.`)) return;
+                    if (!window.confirm(`Confirma a correção?\n\nDe: #${pulseira}\nPara: #${novo}\n\nA comanda será atualizada com o novo número.`)) return;
                     setIsFixModalOpen(false);
-                    setPulseira(novo);
-                    setCurrentOrder(null);
+                    await handleUpdatePulseira(novo);
                   }}
                   className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl font-bold text-sm transition-all active:scale-95"
                 >

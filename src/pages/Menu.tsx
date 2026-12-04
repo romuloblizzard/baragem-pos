@@ -122,12 +122,12 @@ export default function Menu() {
       {/* PAPER CONTAINER (A4 Proportion) */}
       <div 
         id="printable-menu"
-        className={`relative w-[210mm] h-[297mm] bg-parchment print:w-[210mm] print:h-[297mm] print:m-0 flex flex-col overflow-hidden shadow-[0_0_80px_rgba(0,0,0,0.9)] border-[16px] border-[#36261a] border-double box-border ${config.forceBold ? 'force-bold' : ''}`}
+        className={`relative w-[210mm] h-[297mm] bg-parchment print:w-[210mm] print:h-[297mm] print:m-0 flex flex-col overflow-hidden shadow-[0_0_80px_rgba(0,0,0,0.9)] border-[16px] border-[#36261a] border-double box-border ${currentPage.fontWeightBold ? 'force-bold font-bold' : ''}`}
         style={{ 
           fontFamily: currentPage.fontFamily || 'Inter, sans-serif',
-          fontSize: `${config.globalFontSize || 100}%`,
-          "--watermark-opacity": (config.watermarkOpacity || 15) / 100,
-          "--watermark-saturate": (config.watermarkSaturation || 100) / 100
+          fontSize: `${currentPage.fontSizeMultiplier || 100}%`,
+          "--watermark-opacity": (currentPage.watermarkOpacity ?? 35) / 100,
+          "--watermark-saturate": (currentPage.watermarkSaturation ?? 100) / 100
         } as React.CSSProperties}
       >
         
@@ -243,7 +243,7 @@ export default function Menu() {
                                  {/* Price tag */}
                                  <div className="bg-[#1c130c] border-[1px] border-[#3d2c1e] rounded shadow-[2px_2px_0px_rgba(0,0,0,0.3)] px-3 py-0.5">
                                     <span className="text-[#dfccb3] font-bold text-[1.25em] tracking-widest leading-none drop-shadow-md">
-                                      R$ {prod.price.toFixed(2).replace('.', ',')}
+                                      R$ {Number(prod.price || 0).toFixed(2).replace('.', ',')}
                                     </span>
                                  </div>
                               </div>

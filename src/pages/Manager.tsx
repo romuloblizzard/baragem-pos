@@ -161,11 +161,17 @@ export default function Manager() {
           <button 
             onClick={async () => {
               if (!confirm('Deseja realmente sair dessa conta?')) return;
-              try { await api.logout(localStorage.getItem('pos_employee_id') || undefined); } catch (e) {}
+              try {
+                await api.logout(
+                  localStorage.getItem('pos_employee_id') || undefined,
+                  localStorage.getItem('pos_device_id') || undefined
+                );
+              } catch (e) {}
               localStorage.removeItem('pos_role');
               localStorage.removeItem('pos_employee_name');
               localStorage.removeItem('pos_login_time');
               localStorage.removeItem('pos_employee_id');
+              localStorage.removeItem('pos_last_activity');
               window.location.href = '/';
             }}
             className="p-2 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-400 rounded-lg transition-colors" 
@@ -228,7 +234,11 @@ export default function Manager() {
         {activeTab === 'menu' && (
           <div className="flex flex-col h-[60vh] items-center justify-center gap-8">
             <h2 className="text-4xl font-bold text-slate-100 mb-4">Cardápio Digital</h2>
-            <div className="flex gap-6">
+            <div className="flex flex-wrap justify-center gap-6">
+              <a href="/cardapio" target="_blank" rel="noreferrer" className="bg-emerald-600 hover:bg-emerald-500 text-white px-8 py-6 rounded-2xl flex flex-col items-center gap-3 transition-transform hover:scale-105 shadow-xl shadow-emerald-900/20">
+                <BookOpen size={40} />
+                <span className="font-bold text-lg">Abrir Cardápio Digital (QR)</span>
+              </a>
               <a href="/menu" target="_blank" rel="noreferrer" className="bg-blue-600 hover:bg-blue-500 text-white px-8 py-6 rounded-2xl flex flex-col items-center gap-3 transition-transform hover:scale-105 shadow-xl shadow-blue-900/20">
                 <Printer size={40} />
                 <span className="font-bold text-lg">Visualizar / Imprimir A4</span>
@@ -617,7 +627,7 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
 
   const loadOrders = () => {
     api.getOrders('open').then(setOrders);
-    api.getCashierStatus().then(res => setIsCashierOpen(res?.status === 'open')).catch(() => {});
+    api.getCashierStatus().then(res => setIsCashierOpen(res?.status === 'open')).catch(() => setIsCashierOpen(false));
   };
 
   const toggleOrderSelection = (order: any) => {
@@ -629,8 +639,8 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
   };
 
   const openConfirmPayment = (method: 'cash' | 'debit' | 'credit' | 'pix') => {
-    if (isCashierOpen === false) {
-      alert('🔒 O caixa está FECHADO! Abra o caixa antes de receber qualquer pagamento.');
+    if (isCashierOpen !== true) {
+      alert('🔒 O caixa está FECHADO (ou não foi possível validar o status)! Abra o caixa antes de receber qualquer pagamento.');
       return;
     }
     setPendingPaymentMethod(method);
@@ -957,18 +967,22 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                               </span>
                             </div>
                           ))}
-                          <div className={`flex justify-between items-center p-3 rounded-lg border ${isRecent ? 'bg-blue-500/5 border-blue-500/20' : 'bg-slate-800/30 border-transparent'}`}>
+                          <div className={`flex justify-between items-center p-3 rounded-lg border ${String(item.attendant_name || '').toLowerCase().includes('estorno') ? 'bg-red-950/20 border-red-900/30 opacity-70' : isRecent ? 'bg-blue-500/5 border-blue-500/20' : 'bg-slate-800/30 border-transparent'}`}>
                             {(() => {
-                              const disc = (viewDetailsOrder.item_discounts || []).find((d: any) => d.item_id === item.id);
+                              const isRefundedItem = String(item.attendant_name || '').toLowerCase().includes('estorno');
+                              const disc = !isRefundedItem ? (viewDetailsOrder.item_discounts || []).find((d: any) => d.item_id === item.id) : null;
                               const itemTotalNow = item.quantity * item.price_at_time;
                               return (
                                 <>
                                   <div className="min-w-0 pr-2">
-                                    <p className="font-medium text-slate-200">
+                                    <p className={`font-medium ${isRefundedItem ? 'text-red-400 line-through' : 'text-slate-200'}`}>
                                       {item.product_name}
                                       {item.attendant_name ? <span className="text-xs text-slate-400"> ({item.attendant_name.trim().split(' ')[0]})</span> : ''}
                                     </p>
                                     <p className="text-xs text-slate-500">{item.quantity}x R$ {item.price_at_time.toFixed(2)}</p>
+                                    {isRefundedItem && (
+                                      <p className="text-[10px] text-red-400 font-semibold mt-0.5">[ESTORNADO]</p>
+                                    )}
                                     {disc && (
                                       <p className="text-[10px] text-amber-400 font-semibold mt-0.5">
                                         🏷️ Desc. Gerente: -R$ {Number(disc.discount_amount || 0).toFixed(2).replace('.', ',')} • Aut.: {disc.authorized_by}
@@ -983,11 +997,11 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                                           R$ {Number(disc.original_total || 0).toFixed(2).replace('.', ',')}
                                         </span>
                                       )}
-                                      <p className={`font-bold font-mono ${disc ? 'text-emerald-400' : 'text-slate-300'}`}>
+                                      <p className={`font-bold font-mono ${isRefundedItem ? 'text-red-400' : disc ? 'text-emerald-400' : 'text-slate-300'}`}>
                                         R$ {itemTotalNow.toFixed(2).replace('.', ',')}
                                       </p>
                                     </div>
-                                    {viewDetailsOrder.status !== 'paid' && Number(item.price_at_time || 0) > 0 && (
+                                    {!isRefundedItem && viewDetailsOrder.status !== 'paid' && Number(item.price_at_time || 0) > 0 && (
                                       <button
                                         onClick={() => setDiscountItemTarget(item)}
                                         className="px-2 py-1 text-xs font-bold text-amber-300 bg-amber-500/15 hover:bg-amber-500 hover:text-slate-950 rounded-lg transition-colors"
@@ -996,7 +1010,7 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                                         🏷️ Desc.
                                       </button>
                                     )}
-                                    {viewDetailsOrder.status !== 'paid' && isRecent && (
+                                    {!isRefundedItem && viewDetailsOrder.status !== 'paid' && isRecent && (
                                       <button
                                         onClick={() => openManagerSwapModal(item)}
                                         className="px-2 py-1 text-xs font-bold text-blue-400 bg-blue-500/15 hover:bg-blue-500 hover:text-white rounded-lg transition-colors"
@@ -1005,7 +1019,7 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                                         🔄 Trocar
                                       </button>
                                     )}
-                                    {viewDetailsOrder.status !== 'paid' && (
+                                    {!isRefundedItem && viewDetailsOrder.status !== 'paid' && (
                                       <button
                                         onClick={async () => {
                                           if (!confirm(`Remover "${item.product_name}" da comanda?`)) return;
@@ -1689,12 +1703,17 @@ function History() {
       const now = new Date();
       
       if (historyPeriod === 'today') {
-        const d = new Date(now);
-        d.setHours(0,0,0,0);
-        isoStart = d.toISOString();
+        const dStart = new Date(now);
+        dStart.setHours(0, 0, 0, 0);
+        isoStart = dStart.toISOString();
+        const dEnd = new Date(now);
+        dEnd.setHours(23, 59, 59, 999);
+        isoEnd = dEnd.toISOString();
       } else if (historyPeriod === 'month') {
-        const d = new Date(now.getFullYear(), now.getMonth(), 1);
-        isoStart = d.toISOString();
+        const dStart = new Date(now.getFullYear(), now.getMonth(), 1);
+        isoStart = dStart.toISOString();
+        const dEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+        isoEnd = dEnd.toISOString();
       } else if (historyPeriod === 'custom') {
         if (historyStartDate) {
            const d = new Date(historyStartDate);
@@ -1968,11 +1987,21 @@ function History() {
     const now = new Date();
     let filterStart: Date | null = null;
     let filterEnd: Date | null = null;
-    if (teamDays === 15) { filterStart = new Date(now); filterStart.setDate(filterStart.getDate() - 15); }
-    else if (teamDays === 20) { filterStart = new Date(now); filterStart.setDate(filterStart.getDate() - 20); }
+    if (teamDays === 15) { filterStart = new Date(now); filterStart.setDate(filterStart.getDate() - 15); filterStart.setHours(0, 0, 0, 0); }
+    else if (teamDays === 20) { filterStart = new Date(now); filterStart.setDate(filterStart.getDate() - 20); filterStart.setHours(0, 0, 0, 0); }
     else if (teamDays === 'custom') {
-      if (teamStart) filterStart = new Date(teamStart);
-      if (teamEnd) { filterEnd = new Date(teamEnd); filterEnd.setHours(23, 59, 59, 999); }
+      if (teamStart) {
+        const d = new Date(teamStart);
+        d.setMinutes(d.getMinutes() + d.getTimezoneOffset());
+        d.setHours(0, 0, 0, 0);
+        filterStart = d;
+      }
+      if (teamEnd) {
+        const d = new Date(teamEnd);
+        d.setMinutes(d.getMinutes() + d.getTimezoneOffset());
+        d.setHours(23, 59, 59, 999);
+        filterEnd = d;
+      }
     }
 
     return cashierStats
@@ -2262,11 +2291,18 @@ function History() {
              </div>
           )}
 
-          {subTab === 'swaps' && (
+          {subTab === 'swaps' && (() => {
+             const filteredSwaps = swapAuditLog.filter((sw: any) => {
+               const dt = new Date(sw.created_at);
+               if (historyPeriodBounds.start && dt < historyPeriodBounds.start) return false;
+               if (historyPeriodBounds.end && dt > historyPeriodBounds.end) return false;
+               return true;
+             });
+             return (
              <div className="overflow-x-auto">
                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                  <p className="text-xs text-slate-400">
-                   Auditoria completa de trocas de produtos (quem lançou originalmente, quem trocou, diferença de valor e gerente autorizador).
+                   Auditoria completa de trocas de produtos no período selecionado ({filteredSwaps.length} registro(s)).
                  </p>
                </div>
                <table className="w-full text-left text-sm min-w-[1000px]">
@@ -2282,10 +2318,10 @@ function History() {
                    </tr>
                  </thead>
                  <tbody className="divide-y divide-slate-800">
-                   {swapAuditLog.length === 0 && (
-                     <tr><td colSpan={7} className="text-center py-6 text-slate-500">Nenhuma troca registrada até o momento.</td></tr>
+                   {filteredSwaps.length === 0 && (
+                     <tr><td colSpan={7} className="text-center py-6 text-slate-500">Nenhuma troca registrada neste período.</td></tr>
                    )}
-                   {swapAuditLog.map((sw: any) => {
+                   {filteredSwaps.map((sw: any) => {
                      const isDowngrade = Number(sw.diff || 0) < -0.01;
                      return (
                        <tr key={sw.id} className={isDowngrade ? 'bg-red-950/20' : 'hover:bg-slate-800/40'}>
@@ -2331,19 +2367,26 @@ function History() {
                  </tbody>
                </table>
              </div>
-          )}
+             );
+          })()}
 
           {subTab === 'discounts' && (() => {
-             const totalDiscountsGiven = discountAuditLog.reduce((acc: number, d: any) => acc + Number(d.discount_amount || 0), 0);
+             const filteredDiscounts = discountAuditLog.filter((d: any) => {
+               const dt = new Date(d.created_at);
+               if (historyPeriodBounds.start && dt < historyPeriodBounds.start) return false;
+               if (historyPeriodBounds.end && dt > historyPeriodBounds.end) return false;
+               return true;
+             });
+             const totalDiscountsGiven = filteredDiscounts.reduce((acc: number, d: any) => acc + Number(d.discount_amount || 0), 0);
              return (
                <div className="space-y-4 overflow-x-auto">
                  <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30">
                    <div>
                      <p className="text-xs font-bold text-amber-300 uppercase tracking-wider">Auditoria de Descontos por Item (Desvio de Valor)</p>
-                     <p className="text-xs text-slate-400 mt-0.5">Todo desconto concedido em produtos dentro das comandas fica registrado com gerente autorizador.</p>
+                     <p className="text-xs text-slate-400 mt-0.5">Todo desconto concedido em produtos no período selecionado fica registrado com gerente autorizador.</p>
                    </div>
                    <div className="text-right">
-                     <span className="text-[11px] text-slate-400 block">Total em descontos ({discountAuditLog.length} itens)</span>
+                     <span className="text-[11px] text-slate-400 block">Total em descontos ({filteredDiscounts.length} itens)</span>
                      <strong className="text-xl font-mono font-black text-amber-400">
                        - R$ {totalDiscountsGiven.toFixed(2).replace('.', ',')}
                      </strong>
@@ -2364,10 +2407,10 @@ function History() {
                      </tr>
                    </thead>
                    <tbody className="divide-y divide-slate-800">
-                     {discountAuditLog.length === 0 && (
-                       <tr><td colSpan={8} className="text-center py-6 text-slate-500">Nenhum desconto por item registrado ainda.</td></tr>
+                     {filteredDiscounts.length === 0 && (
+                       <tr><td colSpan={8} className="text-center py-6 text-slate-500">Nenhum desconto por item registrado neste período.</td></tr>
                      )}
-                     {discountAuditLog.map((d: any) => (
+                     {filteredDiscounts.map((d: any) => (
                        <tr key={d.id} className="hover:bg-slate-800/40">
                          <td className="px-4 py-3 text-xs text-slate-400">{new Date(d.created_at).toLocaleString('pt-BR')}</td>
                          <td className="px-4 py-3 font-mono font-bold text-slate-200">
@@ -2949,9 +2992,12 @@ function History() {
                 {sessionOrders.length === 0 && <p className="text-center text-slate-500 py-8">Nenhuma comanda paga nesta sessão.</p>}
                 {sessionOrders.map((order: any) => {
                   const orderSubtotal = order.items?.reduce((acc: number, i: any) => acc + (i.price_at_time * i.quantity), 0) || 0;
-                  const orderDiscount = Math.min(orderSubtotal, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100);
-                  const orderSubtotalWithDiscount = orderSubtotal - orderDiscount;
-                  const taxaEsperada = orderSubtotalWithDiscount * (parseFloat(settings?.service_fee_pct || '10') / 100);
+                  const orderCap = Number(order.discount_cap || 0);
+                  const orderDiscBase = orderCap > 0 ? Math.min(orderSubtotal, orderCap) : orderSubtotal;
+                  const orderDiscount = Number(order.discount_percentage || 0) > 0 ? orderDiscBase * (Number(order.discount_percentage) / 100) : 0;
+                  const orderSubtotalWithDiscount = Math.max(0, orderSubtotal - orderDiscount);
+                  const sessSvcPct = (() => { const v = parseFloat(settings?.service_fee_pct || '0'); return v > 0 ? v : 10; })();
+                  const taxaEsperada = orderSubtotalWithDiscount * (sessSvcPct / 100);
                   const totalEsperado = orderSubtotalWithDiscount + taxaEsperada;
                   
                   const orderTxs = txByOrder[order.id] || [];
@@ -3221,9 +3267,12 @@ function History() {
             <div className="pt-4 border-t border-slate-800">
               {(() => {
                 const subtotal = totalViewDetails;
-                const discount = Math.min(subtotal, viewDetailsOrder.discount_cap || 0) * ((viewDetailsOrder.discount_percentage || 0) / 100);
-                const subtotalWithDiscount = subtotal - discount;
-                const taxa = subtotalWithDiscount * (parseFloat(settings?.service_fee_pct || '10') / 100);
+                const detCap = Number(viewDetailsOrder.discount_cap || 0);
+                const detDiscBase = detCap > 0 ? Math.min(subtotal, detCap) : subtotal;
+                const discount = Number(viewDetailsOrder.discount_percentage || 0) > 0 ? detDiscBase * (Number(viewDetailsOrder.discount_percentage) / 100) : 0;
+                const subtotalWithDiscount = Math.max(0, subtotal - discount);
+                const detSvcPct = (() => { const v = parseFloat(settings?.service_fee_pct || '0'); return v > 0 ? v : 10; })();
+                const taxa = subtotalWithDiscount * (detSvcPct / 100);
                 const totalOrder = subtotalWithDiscount + taxa;
                 const txTotal = (viewDetailsOrder.transactions || []).reduce((a: number, tx: any) => a + Number(tx.amount), 0);
                 
@@ -3543,18 +3592,26 @@ function Team() {
     if (historyTarget) {
       loadHistory({ type: historyTarget.type, id: historyTarget.id }, historyPeriod, historyStartDate, historyEndDate);
     }
-  }, [historyPeriod, historyStartDate, historyEndDate]);
+  }, [historyTarget?.id, historyTarget?.type, historyPeriod, historyStartDate, historyEndDate]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const formData = new FormData(e.target as HTMLFormElement);
     const role = formData.get('role') as string;
     const isLoginRole = role === 'admin' || role === 'waiter' || role === 'employee';
+    const isNewEmployee = !editingEmployee?.id;
 
-    // Auto-generate a random 6 digit PIN if not provided
-    let pin = isLoginRole ? formData.get('pin') as string : null;
+    // Ao criar novo funcionário sem PIN, gera PIN automático de 6 dígitos e exibe no alerta.
+    // Ao editar, deixar vazio mantém o PIN atual ou (se conta bloqueada) bloqueia sem gerar PIN oculto!
+    let pin: string | null = isLoginRole ? String(formData.get('pin') || '').trim() : null;
+    let generatedPin = false;
     if (isLoginRole && !pin) {
-      pin = Math.floor(100000 + Math.random() * 900000).toString();
+      if (isNewEmployee) {
+        pin = Math.floor(100000 + Math.random() * 900000).toString();
+        generatedPin = true;
+      } else {
+        pin = null;
+      }
     }
 
     const rawPulseira = (formData.get('fixed_pulseira') as string || '').trim();
@@ -3566,12 +3623,14 @@ function Team() {
       if (!ok) return;
     }
 
+    const activeFlag = formData.get('active') === 'true' && (!isLoginRole || !!pin);
+
     const data = {
       id: editingEmployee?.id,
       name: formData.get('name'),
       role: role,
       pin: pin,
-      active: formData.get('active') === 'true',
+      active: activeFlag,
       fixed_pulseira: rawPulseira ? rawPulseira.padStart(4, '0') : rawPulseira,
       discount_percentage: Number(formData.get('discount_percentage') || 0),
       discount_cap: Number(formData.get('discount_cap') || 0),
@@ -3582,10 +3641,10 @@ function Team() {
       setIsModalOpen(false);
       setEditingEmployee(null);
       loadData();
-      if (!editingEmployee && isLoginRole) {
+      if (generatedPin && pin) {
         alert(`Funcionário salvo com sucesso!\nO PIN de acesso é: ${pin}\n(Anote este PIN e entregue ao funcionário)`);
       } else {
-        alert('Funcionário atualizado com sucesso!');
+        alert(isNewEmployee ? 'Funcionário cadastrado com sucesso!' : 'Funcionário atualizado com sucesso!');
       }
     } catch (err: any) {
       console.error(err);
@@ -3839,11 +3898,77 @@ function Team() {
         </div>
       </div>
 
+      {/* Gestão de Clientes com Pulseira Fixa / Reservada */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-lg font-bold text-white">📌 Clientes com Pulseira Fixa (Reservada)</h3>
+            <p className="text-xs text-slate-400">Clientes VIP/frequentes com pulseira permanente vinculada</p>
+          </div>
+          <button
+            onClick={() => { setEditingCustomer(null); setIsCustomerModalOpen(true); }}
+            className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 transition-colors"
+          >
+            <Plus size={16} /> Novo Cliente Fixo
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800 text-slate-400 text-xs uppercase">
+                <th className="py-3 px-4">Pulseira</th>
+                <th className="py-3 px-4">Cliente</th>
+                <th className="py-3 px-4">Telefone</th>
+                <th className="py-3 px-4 text-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/50 text-sm">
+              {fixedCustomers.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-6 text-center text-slate-500">Nenhum cliente com pulseira fixa cadastrado.</td>
+                </tr>
+              ) : (
+                fixedCustomers.map((c: any) => (
+                  <tr key={c.id} className="hover:bg-slate-800/30 transition-colors">
+                    <td className="py-3 px-4 font-mono font-bold text-amber-400">#{c.fixed_pulseira}</td>
+                    <td className="py-3 px-4 font-medium text-white">{c.name}</td>
+                    <td className="py-3 px-4 text-slate-400">{c.phone || '—'}</td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          onClick={() => openHistory(c, 'customer')}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                        >
+                          Histórico
+                        </button>
+                        <button
+                          onClick={() => { setEditingCustomer(c); setIsCustomerModalOpen(true); }}
+                          className="px-2.5 py-1 rounded-lg bg-blue-500/20 hover:bg-blue-500/30 text-blue-400 text-xs font-semibold"
+                        >
+                          Editar
+                        </button>
+                        <button
+                          onClick={() => handleUnfixCustomer(c.id)}
+                          className="px-2.5 py-1 rounded-lg bg-red-500/15 hover:bg-red-500/30 text-red-400 text-xs font-semibold"
+                        >
+                          Remover Fixa
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       {isModalOpen && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-6 shadow-2xl">
             <h3 className="text-xl font-bold mb-4">
-              {editingEmployee ? 'Editar Funcionário' : 'Novo Funcionário'}
+              {editingEmployee?.id ? 'Editar Funcionário' : 'Novo Funcionário'}
             </h3>
             <form onSubmit={handleSave} className="space-y-4">
               <div>
@@ -3856,20 +3981,18 @@ function Team() {
                 <select 
                   name="role" 
                   defaultValue={editingEmployee?.role || 'waiter'} 
-                  onChange={(e) => {
-                    const newRole = e.target.value;
-                    setEditingEmployee(prev => ({ ...prev, role: newRole }));
-                  }}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 outline-none text-slate-200"
                 >
-                  <option value="waiter">Cargo</option>
+                  <option value="waiter">Garçom</option>
                   <option value="admin">Gerente</option>
                   <option value="employee">Funcionário</option>
                 </select>
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-400 mb-1">PIN (Vazio = Bloqueado)</label>
+                <label className="block text-sm font-medium text-slate-400 mb-1">
+                  {editingEmployee?.id ? 'PIN de 6 dígitos (Vazio = Sem acesso/Bloqueado)' : 'PIN de 6 dígitos (Vazio = Gerar automático)'}
+                </label>
                 <input name="pin" defaultValue={editingEmployee?.pin} minLength={6} maxLength={6} pattern="\d{6}" placeholder="Ex: 123456" className="w-full bg-slate-800 border border-slate-700 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-500 outline-none font-mono tracking-widest" />
               </div>
 
@@ -4166,9 +4289,7 @@ function Products() {
       baseUnit = 'un';
     }
 
-    const { batches: _ignoreBatchesVol, ...productWithoutBatchesVol } = product;
-    await api.saveProduct({
-      ...productWithoutBatchesVol,
+    await api.updateProductFields(product.id, {
       bottle_volume_ml: convertedVol,
       unit_conversion_factor: convertedVol,
       unit: baseUnit
@@ -4189,16 +4310,16 @@ function Products() {
     
     if (value === product[field]) return;
     
-    const { batches: _ignoreBatchesInline, ...productWithoutBatchesInline } = product;
+    // Atualização cirúrgica: altera APENAS o campo editado (NUNCA sobrescreve estoque concorrente nem recria lotes/modificadores!)
     if (field === 'stock') {
-      await api.saveProduct({ ...productWithoutBatchesInline, stock: value, stock_bottles: Math.floor(Number(value) || 0) });
+      await api.updateProductFields(product.id, { stock: value, stock_bottles: Math.floor(Number(value) || 0) });
     } else {
-      await api.saveProduct({ ...productWithoutBatchesInline, [field]: value });
+      await api.updateProductFields(product.id, { [field]: value });
     }
     const allProducts = await api.getProducts();
     setProducts(allProducts);
     
-    // cost_price update logic
+    // cost_price update logic (respeitando conversão ml/g/l para não explodir custo de composições!)
     if (field === 'cost_price') {
       const compositions = allProducts.filter((p: any) =>
         p.type === 'composition' &&
@@ -4209,10 +4330,15 @@ function Products() {
           const newCost = (comp.ingredients || []).reduce((sum: number, ing: any) => {
             const ingProd = allProducts.find((p: any) => p.id === ing.ingredient_id);
             const unitCost = ing.ingredient_id === product.id ? (value as number) : (ingProd?.cost_price || 0);
-            const qty = ing.quantity || 0;
-            return sum + unitCost * qty;
+            let actualQty = Number(ing.quantity || 0);
+            const vol = Number(ingProd?.bottle_volume_ml || ing.ingredient_bottle_volume_ml || 0);
+            const ingUnit = String(ingProd?.unit || ing.ingredient_unit || '').toLowerCase();
+            if ((vol > 1 && actualQty >= 10 && (ingUnit === 'ml' || ingUnit === 'g' || ingUnit === 'l')) || (vol >= 200 && actualQty >= 50)) {
+              actualQty = actualQty / vol;
+            }
+            return sum + unitCost * actualQty;
           }, 0);
-          await api.saveProduct({ ...comp, cost_price: parseFloat(newCost.toFixed(2)) });
+          await api.updateProductFields(comp.id, { cost_price: parseFloat(newCost.toFixed(2)) });
         }
         api.getProducts().then(setProducts);
       }
@@ -6265,7 +6391,7 @@ function Products() {
                                 >
                                   <option value="">Selecione o produto...</option>
                                   {selectableProducts
-                                .filter(p => p.type !== 'composition' || p.id === ing.ingredient_id)
+                                .filter(p => p.type !== 'composition' || p.id === item.linked_product_id)
                                 .map(p => {
                                     const vol = getProductVolume(p);
                                     const pType = getProductMeasurementType(p);
@@ -6327,7 +6453,7 @@ function Products() {
                                     <span className="font-semibold text-emerald-400">📦 Baixa:</span>
                                     {(() => {
                                       const vol = getProductVolume(linkedProd);
-                                      const qtyNum = parseFloat(item.quantity) || 0;
+                                      const qtyNum = parseBrNumber(item.quantity);
                                       const fmt = linkedProd.purchase_unit || (type === 'liquid' ? 'Garrafa' : (type === 'solid' || type === 'ice') ? 'Pacote' : 'Unidade');
                                       if (currentUnit === 'ml' && vol > 1) {
                                         const frac = (qtyNum / vol).toFixed(2);
@@ -6476,16 +6602,19 @@ function Stock() {
     api.getProducts().then(setProducts);
   }, []);
 
+  const [updatingStockIds, setUpdatingStockIds] = useState<Record<number, boolean>>({});
+
   const updateStock = async (product: any, delta: number) => {
-    const newStock = Math.max(0, parseFloat(((Number(product.stock) || 0) + delta).toFixed(4)));
-    const { batches: _ignoreBatchesStock, ...productWithoutBatches } = product;
-    const isBottle = (product.category_name || '') === 'Garrafa' || Number(product.bottle_volume_ml || 0) > 1;
-    await api.saveProduct({
-      ...productWithoutBatches,
-      stock: newStock,
-      ...(isBottle ? { stock_bottles: Math.floor(newStock) } : {})
-    });
-    api.getProducts().then(setProducts);
+    if (updatingStockIds[product.id]) return;
+    setUpdatingStockIds(prev => ({ ...prev, [product.id]: true }));
+    try {
+      const isBottle = (product.category_name || '') === 'Garrafa' || Number(product.bottle_volume_ml || 0) > 1;
+      await api.adjustProductStockDelta(product.id, delta, isBottle);
+      const refreshed = await api.getProducts();
+      setProducts(refreshed);
+    } finally {
+      setUpdatingStockIds(prev => ({ ...prev, [product.id]: false }));
+    }
   };
 
   const topLevel = products.filter(p => !p.parent_id);
@@ -7282,11 +7411,29 @@ function Settings() {
     loadSettings();
   }, []);
 
+  const ALLOWED_SETTINGS_KEYS = [
+    'establishment_name',
+    'receipt_footer',
+    'fee_debit',
+    'fee_credit',
+    'fee_pix',
+    'service_fee_pct',
+    'cover_fee',
+    'swap_manager_limit',
+    'swap_block_downgrade',
+  ] as const;
+
   const loadSettings = async () => {
     try {
       const data = await api.getSettings();
       if (data && Object.keys(data).length > 0) {
-        setSettings(prev => ({ ...prev, ...data }));
+        const filtered: Record<string, string> = {};
+        for (const k of ALLOWED_SETTINGS_KEYS) {
+          if (data[k] !== undefined && data[k] !== null) {
+            filtered[k] = String(data[k]);
+          }
+        }
+        setSettings(prev => ({ ...prev, ...filtered }));
       }
     } catch (err) {
       console.error('Error loading settings:', err);
@@ -7297,7 +7444,11 @@ function Settings() {
     e.preventDefault();
     setLoading(true);
     try {
-      await api.saveSettings(settings);
+      const payload: Record<string, string> = {};
+      for (const k of ALLOWED_SETTINGS_KEYS) {
+        payload[k] = String((settings as any)[k] ?? '');
+      }
+      await api.saveSettings(payload);
       alert('Configurações salvas com sucesso!');
     } catch (err) {
       alert('Erro ao salvar configurações');
@@ -7978,7 +8129,7 @@ function Purchases() {
             </button>
           </div>
 
-          <form onSubmit={handleSaveSupplier} className="bg-slate-800/60 border border-slate-700 p-4 rounded-xl mb-6 space-y-4 shadow-inner">
+          <form key={editingSupplier?.id || 'new'} onSubmit={handleSaveSupplier} className="bg-slate-800/60 border border-slate-700 p-4 rounded-xl mb-6 space-y-4 shadow-inner">
             <h4 className="font-bold text-sm text-blue-400">
               {editingSupplier ? 'Editar Dados do Fornecedor' : 'Novo Fornecedor'}
             </h4>
@@ -8644,9 +8795,16 @@ function Purchases() {
                     const selectedProduct = products.find(p => p.id === item.product_id);
                     const currentStock = selectedProduct ? parseBrNumber(selectedProduct.stock) : 0;
                     const currentCost = selectedProduct ? Math.max(0, parseBrNumber(selectedProduct.cost_price)) : 0;
-                    const addedStock = parseBrNumber(item.reconciled_quantity);
+                    let addedStock = parseBrNumber(item.reconciled_quantity);
+                    let unitCostWithFreight = parseBrNumber(item.reconciled_unit_cost);
+                    const rawUnitRec = String(item.raw_unit || '').toLowerCase();
+                    const prodUnitRec = String(selectedProduct?.unit || '').toLowerCase();
+                    const hasContainerVolRec = Number(selectedProduct?.bottle_volume_ml || 0) > 1;
+                    if (!hasContainerVolRec && addedStock > 0 && ((rawUnitRec === 'kg' && prodUnitRec === 'g') || (rawUnitRec === 'l' && prodUnitRec === 'ml'))) {
+                      addedStock = addedStock * 1000;
+                      unitCostWithFreight = unitCostWithFreight / 1000;
+                    }
                     const expectedStock = currentStock + addedStock;
-                    const unitCostWithFreight = parseBrNumber(item.reconciled_unit_cost);
                     const estimatedAvgCost = addedStock > 0
                       ? (currentStock <= 0
                           ? (unitCostWithFreight > 0 ? unitCostWithFreight : currentCost)
@@ -9009,9 +9167,16 @@ function Purchases() {
             const selectedProduct = products.find(p => p.id === item.product_id);
             const currentStock = selectedProduct ? parseBrNumber(selectedProduct.stock) : 0;
             const currentCost = selectedProduct ? Math.max(0, parseBrNumber(selectedProduct.cost_price)) : 0;
-            const addedStock = parseBrNumber(item.reconciled_quantity);
+            let addedStock = parseBrNumber(item.reconciled_quantity);
+            let unitCostWithFreight = parseBrNumber(item.reconciled_unit_cost);
+            const rawUnitRec = String(item.raw_unit || '').toLowerCase();
+            const prodUnitRec = String(selectedProduct?.unit || '').toLowerCase();
+            const hasContainerVolRec = Number(selectedProduct?.bottle_volume_ml || 0) > 1;
+            if (!hasContainerVolRec && addedStock > 0 && ((rawUnitRec === 'kg' && prodUnitRec === 'g') || (rawUnitRec === 'l' && prodUnitRec === 'ml'))) {
+              addedStock = addedStock * 1000;
+              unitCostWithFreight = unitCostWithFreight / 1000;
+            }
             const expectedStock = currentStock + addedStock;
-            const unitCostWithFreight = parseBrNumber(item.reconciled_unit_cost);
             const estimatedAvgCost = addedStock > 0
               ? (currentStock <= 0
                   ? (unitCostWithFreight > 0 ? unitCostWithFreight : currentCost)

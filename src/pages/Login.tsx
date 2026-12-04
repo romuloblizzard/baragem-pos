@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Lock, Loader2 } from 'lucide-react';
 
 interface LoginProps {
@@ -11,15 +11,16 @@ interface LoginProps {
 
 export default function Login({ onLogin, error, isLoading, requiresForcePin, onCancelForce }: LoginProps) {
     const [pin, setPin] = useState('');
+    const pinRef = useRef('');
+    pinRef.current = pin;
 
     const handleKeyPress = (num: string) => {
         if (isLoading) return;
-        if (pin.length < 6) {
-            setPin(prev => prev + num);
-            if (pin.length === 5) {
-                onLogin(pin + num);
-                // We don't reset pin here immediately so the UI doesn't flash if error.
-                // It stays filled or they press delete. Or next keypress clears it if we wanted to.
+        if (pinRef.current.length < 6) {
+            const next = pinRef.current + num;
+            setPin(next);
+            if (next.length === 6) {
+                onLogin(next);
             }
         }
     };
@@ -28,6 +29,30 @@ export default function Login({ onLogin, error, isLoading, requiresForcePin, onC
         if (isLoading) return;
         setPin(prev => prev.slice(0, -1));
     };
+
+    // Suporte a teclado físico (0-9, Backspace, Escape) — sem efeito colateral dentro do state updater
+    useEffect(() => {
+        if (requiresForcePin) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (isLoading) return;
+            if (/^\d$/.test(e.key)) {
+                e.preventDefault();
+                if (pinRef.current.length >= 6) return;
+                const next = pinRef.current + e.key;
+                setPin(next);
+                if (next.length === 6) {
+                    onLogin(next);
+                }
+            } else if (e.key === 'Backspace') {
+                e.preventDefault();
+                setPin(prev => prev.slice(0, -1));
+            } else if (e.key === 'Escape') {
+                setPin('');
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [requiresForcePin, isLoading, onLogin]);
 
     if (requiresForcePin) {
         return (
@@ -47,7 +72,10 @@ export default function Login({ onLogin, error, isLoading, requiresForcePin, onC
                         </button>
                         <button
                             disabled={isLoading}
-                            onClick={onCancelForce}
+                            onClick={() => {
+                                setPin('');
+                                onCancelForce?.();
+                            }}
                             className="bg-slate-800 hover:bg-slate-700 text-slate-300 py-3 rounded-lg font-medium transition-all disabled:opacity-50"
                         >
                             Cancelar

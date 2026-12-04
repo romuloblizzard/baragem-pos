@@ -108,14 +108,14 @@ export default function DigitalMenu() {
   }
 
   const pages = config?.pages || [];
-  // Use the global background texture but we'll apply the specific watermark per page.
-  // We can use the first page's font family globally to keep the header consistent.
   const globalFont = pages[0]?.fontFamily || 'Inter, sans-serif';
+  const globalFontSize = pages[0]?.fontSizeMultiplier || 100;
+  const globalForceBold = Boolean(pages[0]?.fontWeightBold);
 
   return (
     <div 
-      className="min-h-screen bg-parchment text-[#1a110a] relative pb-10"
-      style={{ fontFamily: globalFont }}
+      className={`min-h-screen bg-parchment text-[#1a110a] relative pb-10 ${globalForceBold ? 'font-bold' : ''}`}
+      style={{ fontFamily: globalFont, fontSize: `${globalFontSize}%` }}
     >
       {/* Background Texture (Global) */}
       <div className="fixed inset-0 z-0 pointer-events-none opacity-[0.25] mix-blend-multiply bg-[url('https://www.transparenttextures.com/patterns/old-wall.png')]" />
@@ -204,7 +204,7 @@ export default function DigitalMenu() {
                     <div className="grid gap-6">
                       {group.products?.map((p: any) => {
                         const liveProduct = products.find(prod => prod.id === p.id);
-                        if (!liveProduct) return null;
+                        if (!liveProduct || liveProduct.type === 'ingredient') return null;
 
                         return (
                           <div 
@@ -223,7 +223,7 @@ export default function DigitalMenu() {
                             <div className="flex flex-col items-end min-w-[80px]">
                               <span className="text-xs text-[#4a3625] font-bold">R$</span>
                               <span className="text-xl font-black text-[#1a110a] tracking-tighter">
-                                {liveProduct.price.toFixed(2).replace('.', ',')}
+                                {Number(liveProduct.price || 0).toFixed(2).replace('.', ',')}
                               </span>
                             </div>
                           </div>
@@ -246,6 +246,15 @@ export default function DigitalMenu() {
       </footer>
 
       <style dangerouslySetInnerHTML={{__html: `
+        @import url('https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;700&family=Bebas+Neue&family=Rye&family=Cinzel:wght@400;700&family=Special+Elite&family=Playfair+Display:ital,wght@0,400;0,700;1,400&display=swap');
+
+        .bg-parchment {
+          background-color: #d8c3a5;
+          background-image:
+            url('https://www.transparenttextures.com/patterns/wood-pattern.png'),
+            radial-gradient(circle, rgba(230,212,185,1) 0%, rgba(181,154,124,1) 100%);
+        }
+
         .hide-scrollbar::-webkit-scrollbar {
           display: none;
         }

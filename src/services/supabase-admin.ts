@@ -1,21 +1,8 @@
-import { createClient } from '@supabase/supabase-js';
+import { supabase } from './supabase';
 
 /**
- * Cliente Supabase com service_role key.
- * ATENÇÃO: Bypassa todas as políticas RLS.
- * Usar SOMENTE no serviço de impressão (PrintQueue).
- * NUNCA expor esta chave publicamente.
+ * ⚠️ SEGURANÇA: Chaves service_role NUNCA devem ser usadas com prefixo VITE_ no frontend,
+ * pois o Vite embute variáveis VITE_* em texto plano no JavaScript público entregue ao navegador.
+ * Este módulo foi neutralizado e aponta para o cliente autenticado padrão (`supabase`).
  */
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string;
-const serviceRoleKey = import.meta.env.VITE_SUPABASE_SERVICE_KEY as string;
-
-if (!supabaseUrl || !serviceRoleKey) {
-  console.error('[supabase-admin] Chave service_role ausente. Verifique o arquivo .env.local');
-}
-
-export const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false,
-  },
-});
+export const supabaseAdmin = supabase;

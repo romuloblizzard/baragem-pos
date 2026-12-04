@@ -194,7 +194,14 @@ export default function MenuConfigManager() {
         {/* HEADER */}
         <div className="flex items-center justify-between bg-slate-900 border border-slate-800 p-4 rounded-2xl sticky top-4 z-40 shadow-2xl">
           <div className="flex items-center gap-4">
-             <button onClick={() => window.close()} className="p-2 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white transition-colors" title="Fechar guia">
+             <button
+               onClick={() => {
+                 if (window.history.length > 1) window.history.back();
+                 else window.location.href = '/manager';
+               }}
+               className="p-2 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white transition-colors"
+               title="Voltar ao Painel"
+             >
                 <ArrowLeft size={24} />
              </button>
              <div>
@@ -501,7 +508,9 @@ export default function MenuConfigManager() {
 
                <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-950">
                   {['Sem Categoria', ...Array.from(new Set(allProducts.map(p => p.category_name || 'Sem Categoria'))).filter(c => c !== 'Sem Categoria').sort()].map(cat => {
-                     const prods = allProducts.filter(p => (p.category_name || 'Sem Categoria') === cat && p.name.toLowerCase().includes(searchQuery.toLowerCase()));
+                     const q = searchQuery.trim().toLowerCase();
+                     const catMatches = !q || cat.toLowerCase().includes(q);
+                     const prods = allProducts.filter(p => (p.category_name || 'Sem Categoria') === cat && (catMatches || p.name.toLowerCase().includes(q)));
                      if (prods.length === 0) return null;
 
                      return (

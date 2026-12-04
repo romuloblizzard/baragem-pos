@@ -7,6 +7,9 @@ interface HomeProps {
 
 export default function Home({ onLogout }: HomeProps) {
   const employeeName = localStorage.getItem('pos_employee_name') || '';
+  const userRole = localStorage.getItem('pos_role') || '';
+  const isAdmin = userRole === 'admin';
+  const canPrint = userRole === 'admin' || userRole === 'employee';
 
   return (
     <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-4 relative overflow-hidden">
@@ -26,18 +29,20 @@ export default function Home({ onLogout }: HomeProps) {
         </div>
 
         <div className="grid gap-4">
-          <Link 
-            to="/manager"
-            className="group relative flex items-center gap-4 p-6 rounded-2xl bg-slate-900/50 border border-slate-800 hover:border-blue-500/50 hover:bg-slate-800/50 transition-all duration-300"
-          >
-            <div className="p-4 rounded-xl bg-blue-500/10 text-blue-400 group-hover:scale-110 transition-transform">
-              <ClipboardList size={32} />
-            </div>
-            <div className="text-left">
-              <h3 className="text-lg font-semibold text-slate-200">Painel Gerencial</h3>
-              <p className="text-sm text-slate-500">Controle de caixa, estoque e produtos</p>
-            </div>
-          </Link>
+          {isAdmin && (
+            <Link 
+              to="/manager"
+              className="group relative flex items-center gap-4 p-6 rounded-2xl bg-slate-900/50 border border-slate-800 hover:border-blue-500/50 hover:bg-slate-800/50 transition-all duration-300"
+            >
+              <div className="p-4 rounded-xl bg-blue-500/10 text-blue-400 group-hover:scale-110 transition-transform">
+                <ClipboardList size={32} />
+              </div>
+              <div className="text-left">
+                <h3 className="text-lg font-semibold text-slate-200">Painel Gerencial</h3>
+                <p className="text-sm text-slate-500">Controle de caixa, estoque e produtos</p>
+              </div>
+            </Link>
+          )}
 
           <Link 
             to="/waiter"
@@ -52,18 +57,20 @@ export default function Home({ onLogout }: HomeProps) {
             </div>
           </Link>
 
-          <Link 
-            to="/print"
-            className="group relative flex items-center gap-4 p-6 rounded-2xl bg-slate-900/50 border border-slate-800 hover:border-amber-500/50 hover:bg-slate-800/50 transition-all duration-300"
-          >
-            <div className="p-4 rounded-xl bg-amber-500/10 text-amber-400 group-hover:scale-110 transition-transform">
-              <Printer size={32} />
-            </div>
-            <div className="text-left">
-              <h3 className="text-lg font-semibold text-slate-200">Fila de Impressão</h3>
-              <p className="text-sm text-slate-500">Impressão automática do bar</p>
-            </div>
-          </Link>
+          {canPrint && (
+            <Link 
+              to="/print"
+              className="group relative flex items-center gap-4 p-6 rounded-2xl bg-slate-900/50 border border-slate-800 hover:border-amber-500/50 hover:bg-slate-800/50 transition-all duration-300"
+            >
+              <div className="p-4 rounded-xl bg-amber-500/10 text-amber-400 group-hover:scale-110 transition-transform">
+                <Printer size={32} />
+              </div>
+              <div className="text-left">
+                <h3 className="text-lg font-semibold text-slate-200">Fila de Impressão</h3>
+                <p className="text-sm text-slate-500">Impressão automática do bar</p>
+              </div>
+            </Link>
+          )}
         </div>
 
         <button

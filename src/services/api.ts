@@ -1,6 +1,47 @@
 import { supabase } from './supabase';
 import { parseBrNumber } from '../utils/numberFormat';
 
+// Paginação automática em blocos de 1.000 linhas para evitar o corte silencioso do PostgREST/Supabase
+async function fetchAllRows<T = any>(buildQuery: (from: number, to: number) => any, maxRows = 50000): Promise<T[]> {
+  const pageSize = 1000;
+  const all: T[] = [];
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const to = from + pageSize - 1;
+    const { data, error } = await buildQuery(from, to);
+    if (error) throw error;
+    const rows = data || [];
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+  }
+  return all;
+}
+
+// Converte ISO string (ou YYYY-MM-DD) para data local YYYY-MM-DD sem deslocar para o dia seguinte em UTC-3
+function toLocalDateStr(input: string): string {
+  if (!input) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(input.trim())) return input.trim();
+  const d = new Date(input);
+  if (isNaN(d.getTime())) return input.split('T')[0];
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+async function assertCashierIsOpen(): Promise<void> {
+  const { data: openSession, error } = await supabase
+    .from('cashier_sessions')
+    .select('id')
+    .eq('status', 'open')
+    .order('opened_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error('Não foi possível validar o status do caixa. Verifique sua conexão.');
+  if (!openSession) {
+    throw new Error('🔒 Caixa fechado! Solicite ao gerente que abra o caixa antes de registrar vendas ou pagamentos.');
+  }
+}
+
 export const api = {
   // Categories
   getCategories: async () => {
@@ -402,6 +443,38 @@ export const api = {
     return { success: true };
   },
 
+  // Atualização cirúrgica de campos pontuais (preço/categoria/custo) sem sobrescrever estoque concorrente nem recriar lotes/modificadores
+  updateProductFields: async (productId: number, fields: Record<string, any>) => {
+    const { error } = await supabase
+      .from('products')
+      .update(fields)
+      .eq('id', productId);
+    if (error) throw error;
+    return { success: true };
+  },
+
+  // Ajuste de estoque por delta (+1 / -1) lendo sempre o valor mais recente do banco (evita lost update com vendas simultâneas)
+  adjustProductStockDelta: async (productId: number, delta: number, isBottle: boolean = false) => {
+    const { data: prod, error: fetchErr } = await supabase
+      .from('products')
+      .select('stock, bottle_volume_ml')
+      .eq('id', productId)
+      .single();
+    if (fetchErr || !prod) throw fetchErr || new Error('Produto não encontrado.');
+    const freshStock = Number(prod.stock || 0);
+    const newStock = Math.max(0, parseFloat((freshStock + delta).toFixed(4)));
+    const updatePayload: any = { stock: newStock };
+    if (isBottle || Number(prod.bottle_volume_ml || 0) > 1) {
+      updatePayload.stock_bottles = Math.floor(newStock);
+    }
+    const { error: updErr } = await supabase
+      .from('products')
+      .update(updatePayload)
+      .eq('id', productId);
+    if (updErr) throw updErr;
+    return { success: true, stock: newStock };
+  },
+
   // Customers
   searchCustomers: async (q: string) => {
     const { data, error } = await supabase
@@ -530,7 +603,10 @@ export const api = {
       const consumption = orderItems.reduce((acc: number, i: any) => acc + (i.price_at_time * i.quantity), 0);
       const itemsCount = orderItems.reduce((acc: number, i: any) => acc + i.quantity, 0);
       
-      const discount = Math.min(consumption, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100);
+      const discountPct = Number(order.discount_percentage || 0);
+      const discountCap = Number(order.discount_cap || 0);
+      const discountBase = discountCap > 0 ? Math.min(consumption, discountCap) : consumption;
+      const discount = discountPct > 0 ? parseFloat((discountBase * (discountPct / 100)).toFixed(2)) : 0;
       const service = (consumption - discount) * serviceFeePct;
       
       const orderTxs = (transactions || []).filter(t => t.order_id === order.id);
@@ -639,14 +715,20 @@ export const api = {
     }));
   },
   getOrder: async (pulseira: string) => {
-    const padded = pulseira.padStart(3, '0');
-    // pulseira can be the display pulseira OR the internal order ID if they typed that.
-    const searchId = !isNaN(Number(pulseira)) ? Number(pulseira) : 0;
-    
+    const clean = String(pulseira || '').trim();
+    const digits = clean.replace(/\D/g, '');
+    const padded4 = digits ? digits.padStart(4, '0') : clean;
+    const padded3 = digits ? digits.padStart(3, '0') : clean;
+    const orFilters = Array.from(new Set([clean, padded4, padded3]))
+      .filter(Boolean)
+      .map(v => `pulseira.eq.${v}`)
+      .join(',');
+
+    // Busca EXCLUSIVAMENTE por pulseira (nunca por id interno, evitando abrir a comanda de outro cliente!)
     const { data: order, error } = await supabase
       .from('orders')
       .select('*')
-      .or(`pulseira.eq.${pulseira},pulseira.eq.${padded},id.eq.${searchId}`)
+      .or(orFilters)
       .eq('status', 'open')
       .order('created_at', { ascending: false })
       .limit(1)
@@ -673,9 +755,9 @@ export const api = {
       .eq('order_id', order.id);
     if (txsError) throw txsError;
 
-    // Resolve fixed info, swaps, item discounts and refunded-to-stock history
+    // Resolve fixed info usando order.pulseira real, além de swaps, descontos e estornos
     const [owner, swaps, itemDiscounts, refunds] = await Promise.all([
-      api.findFixedOwner(pulseira),
+      api.findFixedOwner(order.pulseira),
       api.getOrderSwaps(order.id),
       api.getOrderItemDiscounts(order.id),
       api.getOrderRefunds(order.id)
@@ -746,9 +828,7 @@ export const api = {
         finalData.discount_cap = owner.discount_cap;
       }
     } else if (isEmployeeRange) {
-      // In this range, if no owner found, we might block or handle differently
-      // The user wants it restricted.
-      console.log("No fixed owner for employee range pulseira");
+      throw new Error(`A pulseira #${data.pulseira} pertence à faixa restrita de funcionários (9975-9999) e não está vinculada a nenhum funcionário.`);
     }
 
       const employee_id = localStorage.getItem('pos_employee_id');
@@ -775,6 +855,18 @@ export const api = {
     return { success: true };
   },
   addOrderItems: async (orderId: number, items: any[]) => {
+    // 0. Valida caixa aberto e comanda realmente aberta (evita lançar em comanda já paga ou com caixa fechado)
+    await assertCashierIsOpen();
+    const { data: targetOrder, error: orderCheckErr } = await supabase
+      .from('orders')
+      .select('id, status')
+      .eq('id', orderId)
+      .maybeSingle();
+    if (orderCheckErr) throw orderCheckErr;
+    if (!targetOrder || targetOrder.status !== 'open') {
+      throw new Error('Esta comanda já foi fechada ou cancelada! Não é possível lançar novos itens.');
+    }
+
     // Atualiza o atendente da comanda com o garçom ativo
     const employee_id = localStorage.getItem('pos_employee_id');
     const attendant_name = localStorage.getItem('pos_employee_name');
@@ -782,11 +874,10 @@ export const api = {
       await supabase.from('orders').update({
         employee_id: employee_id || null,
         attendant_name: attendant_name || 'Desconhecido'
-      }).eq('id', orderId);
+      }).eq('id', orderId).eq('status', 'open');
     }
 
     // 1. Fetch all product details needed for price_at_time in a single query
-    // This is a safety check. For items with modifiers, we trust the calculated price from frontend
     const productIds = items.map(i => i.id);
     const { data: products, error: prodError } = await supabase
       .from('products')
@@ -795,20 +886,17 @@ export const api = {
 
     if (prodError) throw prodError;
 
-    // 2. Process items one by one to handle modifiers
-    for (const item of items) {
-      const product = products.find(p => p.id === item.id);
-      if (!product) continue;
+    // 2. Process items one by one with rollback se falhar ao gravar modificadores
+    const insertedIds: number[] = [];
+    try {
+      for (const item of items) {
+        const product = products.find(p => p.id === item.id);
+        if (!product) continue;
 
-      // Use the overridden price if provided (calculated in frontend for combos)
-      const finalPrice = item.price_at_time !== undefined ? item.price_at_time : product.price;
-      const finalCost = item.cost_at_time !== undefined ? item.cost_at_time : (product.cost_price || 0);
-
-        const attendant_name = localStorage.getItem('pos_employee_name');
+        const finalPrice = item.price_at_time !== undefined ? item.price_at_time : product.price;
+        const finalCost = item.cost_at_time !== undefined ? item.cost_at_time : (product.cost_price || 0);
         const hasModifiers = Array.isArray(item.modifiers) && item.modifiers.length > 0;
 
-        // Se o item tem modificadores, nasce com printed: true temporário e só libera printed: false
-        // após gravar todos os modificadores (evita o ticket sair na cozinha sem os sabores em rede lenta)
         const { data: insertedItem, error: itemError } = await supabase
           .from('order_items')
           .insert({
@@ -820,44 +908,56 @@ export const api = {
             attendant_name: attendant_name || 'Desconhecido',
             printed: hasModifiers ? true : false
           })
-        .select()
-        .single();
+          .select()
+          .single();
 
-      if (itemError) throw itemError;
+        if (itemError) throw itemError;
+        insertedIds.push(insertedItem.id);
 
-      // 3. Handle modifiers if any (multiplicando por item.quantity para múltiplos combos no carrinho!)
-      if (hasModifiers) {
-        const itemMultiplier = Math.max(1, Math.round(Number(item.quantity) || 1));
-        const modifierInserts: any[] = [];
-        for (const m of item.modifiers) {
-          const rawModQty = m.quantity !== undefined ? parseFloat(m.quantity) : 1;
-          // Para frações (< 1, ex: 0.25 garrafa), 1 linha com modifier_item_id já baixa a fração via trigger;
-          // para inteiros (>= 1, ex: 1 ou 4 Red Bulls), repete por unidade. Sempre multiplica por itemMultiplier!
-          const perComboRows = rawModQty >= 1 ? Math.round(rawModQty) : 1;
-          const totalRows = perComboRows * itemMultiplier;
-          const unitPrice = (m.price_at_time || 0) / perComboRows;
-          const unitCost = (m.cost_at_time || 0) / perComboRows;
+        if (hasModifiers) {
+          const itemMultiplier = Math.max(1, Math.round(Number(item.quantity) || 1));
+          const modifierInserts: any[] = [];
+          for (const m of item.modifiers) {
+            // Usa m.count (nº real de cliques escolhidos no Wizard) quando disponível!
+            // Assim, escolher 3x um modificador fracionado (0.03 ou 0.2) insere 3 linhas (3x no estoque e na cozinha),
+            // e escolher 1x uma opção cuja receita já é 2un insere 1 linha (não 4un!).
+            const rawModQty = m.quantity !== undefined ? parseFloat(m.quantity) : 1;
+            const explicitCount = m.count !== undefined && Number(m.count) > 0 ? Math.round(Number(m.count)) : null;
+            const perComboRows = explicitCount ?? (rawModQty >= 1 ? Math.round(rawModQty) : 1);
+            const totalRows = perComboRows * itemMultiplier;
+            const unitPrice = (m.price_at_time || 0) / perComboRows;
+            const unitCost = (m.cost_at_time || 0) / perComboRows;
 
-          for (let i = 0; i < totalRows; i++) {
-            modifierInserts.push({
-              order_item_id: insertedItem.id,
-              modifier_item_id: m.modifier_item_id,
-              product_id: m.product_id,
-              price_at_time: unitPrice,
-              cost_at_time: unitCost
-            });
+            for (let i = 0; i < totalRows; i++) {
+              modifierInserts.push({
+                order_item_id: insertedItem.id,
+                modifier_item_id: m.modifier_item_id,
+                product_id: m.product_id,
+                price_at_time: unitPrice,
+                cost_at_time: unitCost
+              });
+            }
           }
-        }
 
-        if (modifierInserts.length > 0) {
-          const { error: modError } = await supabase.from('order_item_modifiers').insert(modifierInserts);
-          if (modError) throw modError;
-        }
+          if (modifierInserts.length > 0) {
+            const { error: modError } = await supabase.from('order_item_modifiers').insert(modifierInserts);
+            if (modError) throw modError;
+          }
 
-        // Libera o ticket para a fila de impressão agora que todos os sabores já foram gravados
-        await supabase.from('order_items').update({ printed: false }).eq('id', insertedItem.id);
-        // Nota: O estoque dos modificadores ja e abatido automaticamente pelo Trigger do PostgreSQL na tabela order_item_modifiers.
+          await supabase.from('order_items').update({ printed: false }).eq('id', insertedItem.id);
+        }
       }
+    } catch (batchErr) {
+      // Rollback dos itens já inseridos nesse envio parcial para evitar pedido duplicado ao tentar de novo
+      for (const rollbackId of insertedIds) {
+        try {
+          await supabase.from('order_item_modifiers').delete().eq('order_item_id', rollbackId);
+          await supabase.from('order_items').delete().eq('id', rollbackId);
+        } catch (rbErr) {
+          console.error('Aviso rollback item:', rollbackId, rbErr);
+        }
+      }
+      throw batchErr;
     }
 
     return { success: true };
@@ -888,9 +988,14 @@ export const api = {
     }
   },
   refundOrderItem: async (orderId: number, itemId: number, waiterPin: string, returnToStock: boolean = false) => {
-    // 1. Verify waiter PIN
-    const { data: emp, error: empError } = await supabase.from('employees').select('id, name').eq('pin', waiterPin).single();
-    if (empError || !emp) throw new Error('PIN inválido');
+    // 1. Verify waiter PIN (somente contas ATIVAS!)
+    const { data: emp, error: empError } = await supabase
+      .from('employees')
+      .select('id, name, active')
+      .eq('pin', waiterPin)
+      .eq('active', true)
+      .maybeSingle();
+    if (empError || !emp) throw new Error('PIN inválido ou conta bloqueada');
 
     // 2. Get item details (with product and modifiers for history)
     const { data: item } = await supabase
@@ -900,8 +1005,32 @@ export const api = {
       .eq('order_id', orderId)
       .single();
     if (!item) throw new Error('Item não encontrado');
+    if (String(item.attendant_name || '').toLowerCase().includes('estorno')) {
+      throw new Error('Este item já foi estornado anteriormente.');
+    }
 
     const empFirstName = emp.name.split(' ')[0];
+
+    // Limpa eventual registro de desconto desse item para não deixar desconto fantasma na auditoria nem na tela
+    const clearItemDiscountAudit = async () => {
+      try {
+        const existingOrderDiscounts = await api.getOrderItemDiscounts(orderId);
+        if (existingOrderDiscounts.some((d: any) => d.item_id === itemId)) {
+          const filteredOrder = existingOrderDiscounts.filter((d: any) => d.item_id !== itemId);
+          await supabase
+            .from('settings')
+            .upsert({ key: `order_discounts_${orderId}`, value: JSON.stringify(filteredOrder) }, { onConflict: 'key' });
+
+          const existingAudit = await api.getDiscountAuditLog();
+          const filteredAudit = existingAudit.filter((d: any) => !(d.order_id === orderId && d.item_id === itemId));
+          await supabase
+            .from('settings')
+            .upsert({ key: 'discount_audit_log', value: JSON.stringify(filteredAudit) }, { onConflict: 'key' });
+        }
+      } catch (e) {
+        console.error('Aviso ao limpar auditoria de desconto no estorno:', e);
+      }
+    };
 
     if (returnToStock) {
       // Devolve o estoque usando a própria trigger oficial do banco (DELETE modifiers + DELETE item)
@@ -910,6 +1039,8 @@ export const api = {
 
       const { error: itemDelErr } = await supabase.from('order_items').delete().eq('id', itemId).eq('order_id', orderId);
       if (itemDelErr) throw itemDelErr;
+
+      await clearItemDiscountAudit();
 
       // Persiste histórico estruturado para continuar aparecendo [ESTORNADO] na comanda e na impressão
       try {
@@ -938,16 +1069,18 @@ export const api = {
       return { success: true, returnedToStock: true };
     }
 
-    // Caso NÃO devolva ao estoque (bebida já preparada/quebrada/cortesia): zera valor mantendo histórico no order_items
+    // Caso NÃO devolva ao estoque (bebida já preparada/quebrada/cortesia): zera valor e marca printed: true (evita imprimir na cozinha!)
     const newAttendantName = item.attendant_name ? `${item.attendant_name} (Estorno: ${empFirstName})` : `Estorno: ${empFirstName}`;
 
     const { error } = await supabase.from('order_items').update({
        price_at_time: 0,
        cost_at_time: 0,
+       printed: true,
        attendant_name: newAttendantName
     }).eq('id', itemId).eq('order_id', orderId);
 
     if (error) throw error;
+    await clearItemDiscountAudit();
     return { success: true, returnedToStock: false };
   },
   getOrderSwaps: async (orderId: number) => {
@@ -982,28 +1115,54 @@ export const api = {
 
   getPrintCancelQueue: async () => {
     try {
-      const { data } = await supabase
-        .from('settings')
-        .select('value')
-        .eq('key', 'print_cancel_queue')
-        .maybeSingle();
-      if (!data?.value) return [];
-      const parsed = JSON.parse(data.value);
-      return Array.isArray(parsed) ? parsed : [];
+      const [{ data: itemRows }, { data: legacyRow }] = await Promise.all([
+        supabase.from('settings').select('key, value').like('key', 'print_cancel_item_%'),
+        supabase.from('settings').select('value').eq('key', 'print_cancel_queue').maybeSingle()
+      ]);
+      const items: any[] = [];
+      for (const row of itemRows || []) {
+        try {
+          if (row.value) items.push(JSON.parse(row.value));
+        } catch {}
+      }
+      if (legacyRow?.value) {
+        try {
+          const parsed = JSON.parse(legacyRow.value);
+          if (Array.isArray(parsed)) items.push(...parsed);
+        } catch {}
+      }
+      return items.sort((a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
     } catch {
       return [];
     }
   },
 
   removePrintCancelItem: async (cancelId: string) => {
+    // 1. Deleta chave individual atômica (sem race condition entre duas trocas simultâneas!)
+    const { error: delErr } = await supabase
+      .from('settings')
+      .delete()
+      .eq('key', `print_cancel_item_${cancelId}`);
+    if (delErr) throw delErr;
+
+    // 2. Remove também de eventual fila legada
     try {
-      const existing = await api.getPrintCancelQueue();
-      const updated = existing.filter((item: any) => item.id !== cancelId);
-      await supabase
+      const { data: legacyRow } = await supabase
         .from('settings')
-        .upsert({ key: 'print_cancel_queue', value: JSON.stringify(updated) }, { onConflict: 'key' });
+        .select('value')
+        .eq('key', 'print_cancel_queue')
+        .maybeSingle();
+      if (legacyRow?.value) {
+        const parsed = JSON.parse(legacyRow.value);
+        if (Array.isArray(parsed) && parsed.some((x: any) => x.id === cancelId)) {
+          const updated = parsed.filter((x: any) => x.id !== cancelId);
+          await supabase
+            .from('settings')
+            .upsert({ key: 'print_cancel_queue', value: JSON.stringify(updated) }, { onConflict: 'key' });
+        }
+      }
     } catch (err) {
-      console.error('Aviso ao limpar item da fila de cancelamento de impressão:', err);
+      console.error('Aviso ao limpar item legado da fila de cancelamento:', err);
     }
   },
 
@@ -1053,11 +1212,15 @@ export const api = {
         .single(),
       supabase
         .from('orders')
-        .select('pulseira, customer_name')
+        .select('pulseira, customer_name, status')
         .eq('id', orderId)
         .maybeSingle()
     ]);
     if (itemErr || !item) throw new Error('Item não encontrado para aplicar desconto.');
+    if (!orderInfo || orderInfo.status !== 'open') throw new Error('Não é possível aplicar desconto em comanda já fechada ou cancelada.');
+    if (String(item.attendant_name || '').toLowerCase().includes('estorno')) {
+      throw new Error('Não é possível aplicar desconto em um item já estornado.');
+    }
 
     const qty = Number(item.quantity || 1);
     const currentUnitPrice = Number(item.price_at_time || 0);
@@ -1067,7 +1230,12 @@ export const api = {
     if (targetTotal < 0) throw new Error('O novo valor não pode ser negativo.');
     if (targetTotal >= currentTotal) throw new Error('O novo valor deve ser menor que o valor atual do item.');
 
-    const newUnitPrice = parseFloat((targetTotal / qty).toFixed(2));
+    // Calcula preço unitário real e garante que houve redução efetiva no preço unitário
+    let newUnitPrice = parseFloat((targetTotal / qty).toFixed(2));
+    if (newUnitPrice >= currentUnitPrice && targetTotal < currentTotal) {
+      newUnitPrice = Math.max(0, parseFloat((currentUnitPrice - 0.01).toFixed(2)));
+    }
+    const actualNewTotal = parseFloat((newUnitPrice * qty).toFixed(2));
 
     // Atualiza apenas price_at_time — NÃO dispara trigger de estoque!
     const { error: updErr } = await supabase
@@ -1077,12 +1245,12 @@ export const api = {
       .eq('order_id', orderId);
     if (updErr) throw updErr;
 
-    // Preserva o preço cheio original caso o mesmo item receba um 2º ajuste de desconto
+    // Preserva o preço cheio original caso o mesmo item receba um 2º ajuste de desconto e usa actualNewTotal (bate 100% com a comanda!)
     const existingOrderDiscounts = await api.getOrderItemDiscounts(orderId);
     const prevRecord = existingOrderDiscounts.find((d: any) => d.item_id === itemId);
     const originalUnitPrice = prevRecord ? Number(prevRecord.original_unit_price) : currentUnitPrice;
     const originalTotal = parseFloat((originalUnitPrice * qty).toFixed(2));
-    const totalDiscountAmount = parseFloat((originalTotal - targetTotal).toFixed(2));
+    const totalDiscountAmount = parseFloat((originalTotal - actualNewTotal).toFixed(2));
 
     const requestedBy = (localStorage.getItem('pos_employee_name') || 'Atendente').trim().split(' ')[0];
     const prodName = (item as any)?.products?.name || 'Produto';
@@ -1098,7 +1266,7 @@ export const api = {
       original_unit_price: originalUnitPrice,
       original_total: originalTotal,
       new_unit_price: newUnitPrice,
-      new_total: targetTotal,
+      new_total: actualNewTotal,
       discount_amount: totalDiscountAmount,
       authorized_by: (authorizedByManagerName || 'Gerente').trim().split(' ')[0],
       requested_by: requestedBy,
@@ -1138,16 +1306,20 @@ export const api = {
         .single(),
       supabase
         .from('orders')
-        .select('pulseira, customer_name')
+        .select('pulseira, customer_name, status')
         .eq('id', orderId)
         .maybeSingle()
     ]);
     if (oldErr || !oldItem) throw new Error('Item original não encontrado para troca.');
+    if (!orderInfo || orderInfo.status !== 'open') throw new Error('Não é possível trocar itens de uma comanda fechada ou cancelada.');
+    if (String((oldItem as any).attendant_name || '').toLowerCase().includes('estorno')) {
+      throw new Error('Este item já foi estornado e não pode ser trocado (evita devolução indevida ao estoque).');
+    }
 
     // 2. Buscar produto novo e validar que não é produto pai variável, nem Combo com Wizard, e que tem estoque
     const { data: product, error: prodError } = await supabase
       .from('products')
-      .select('*, modifier_groups:product_modifier_groups(id)')
+      .select('*, modifier_groups:product_modifier_groups(id), ingredients:product_ingredients(quantity, ingredient:products!product_ingredients_ingredient_id_fkey(name, stock, unit, bottle_volume_ml))')
       .eq('id', newProductId)
       .single();
     if (prodError || !product) throw new Error('Novo produto não encontrado para troca.');
@@ -1163,6 +1335,21 @@ export const api = {
     if (product.type === 'simple' && product.stock !== null && product.stock !== undefined && Number(product.stock) < qty) {
       throw new Error(`Estoque insuficiente para "${product.name}" (disponível: ${product.stock}, necessário: ${qty}).`);
     }
+    if (product.type === 'composition' && Array.isArray((product as any).ingredients) && (product as any).ingredients.length > 0) {
+      for (const ing of (product as any).ingredients) {
+        let actualQty = Number(ing.quantity || 0);
+        const vol = Number(ing.ingredient?.bottle_volume_ml || 0);
+        const ingUnit = String(ing.ingredient?.unit || '').toLowerCase();
+        if ((vol > 1 && actualQty >= 10 && (ingUnit === 'ml' || ingUnit === 'g' || ingUnit === 'l')) || (vol >= 200 && actualQty >= 50)) {
+          actualQty = actualQty / vol;
+        }
+        const needed = actualQty * qty;
+        const avail = Number(ing.ingredient?.stock || 0);
+        if (needed > avail + 0.0001) {
+          throw new Error(`Estoque insuficiente do ingrediente "${ing.ingredient?.name || 'insumo'}" para "${product.name}" (disponível: ${avail}, necessário: ${needed.toFixed(2)}).`);
+        }
+      }
+    }
     const oldUnitPrice = Number((oldItem as any).price_at_time || 0);
     const oldTotal = parseFloat((oldUnitPrice * qty).toFixed(2));
     const newUnitPrice = Number(product.price || 0);
@@ -1170,7 +1357,8 @@ export const api = {
     const diff = parseFloat((newTotal - oldTotal).toFixed(2));
 
     const originalAttendant = String((oldItem as any).attendant_name || 'Atendente').trim().split(' ')[0];
-    const swappedBy = (localStorage.getItem('pos_employee_name') || 'Atendente').trim().split(' ')[0];
+    const fullSwappedBy = (localStorage.getItem('pos_employee_name') || 'Atendente').trim();
+    const swappedBy = fullSwappedBy.split(' ')[0];
 
     // 3. Inserir o novo item normalmente como novo pedido (dispara trigger AFTER INSERT para baixar estoque do produto novo)
     const { data: insertedItem, error: insertError } = await supabase
@@ -1181,7 +1369,7 @@ export const api = {
         quantity: qty,
         price_at_time: newUnitPrice,
         cost_at_time: product.cost_price || 0,
-        attendant_name: swappedBy,
+        attendant_name: fullSwappedBy,
         printed: false
       })
       .select()
@@ -1246,8 +1434,19 @@ export const api = {
         .from('settings')
         .upsert({ key: 'swap_audit_log', value: JSON.stringify(updatedAuditLog) }, { onConflict: 'key' });
 
-      // Enfileira aviso de cancelamento do item antigo para a Cozinha/Bar (evita produzir os dois itens)
-      const existingCancelQueue = await api.getPrintCancelQueue();
+      // Remove eventual desconto associado ao item antigo trocado (evita desconto fantasma no relatório)
+      const existingOrderDiscounts = await api.getOrderItemDiscounts(orderId);
+      if (existingOrderDiscounts.some((d: any) => d.item_id === itemId)) {
+        await supabase
+          .from('settings')
+          .upsert({ key: `order_discounts_${orderId}`, value: JSON.stringify(existingOrderDiscounts.filter((d: any) => d.item_id !== itemId)) }, { onConflict: 'key' });
+        const existingDiscAudit = await api.getDiscountAuditLog();
+        await supabase
+          .from('settings')
+          .upsert({ key: 'discount_audit_log', value: JSON.stringify(existingDiscAudit.filter((d: any) => !(d.order_id === orderId && d.item_id === itemId))) }, { onConflict: 'key' });
+      }
+
+      // Enfileira aviso de cancelamento em chave individual atômica (sem perda em trocas simultâneas!)
       const cancelTicket = {
         id: swapRecord.id,
         order_id: orderId,
@@ -1260,10 +1459,9 @@ export const api = {
         swapped_by: swappedBy,
         created_at: swapRecord.created_at
       };
-      const updatedCancelQueue = [...existingCancelQueue, cancelTicket].slice(-100);
       await supabase
         .from('settings')
-        .upsert({ key: 'print_cancel_queue', value: JSON.stringify(updatedCancelQueue) }, { onConflict: 'key' });
+        .upsert({ key: `print_cancel_item_${swapRecord.id}`, value: JSON.stringify(cancelTicket) }, { onConflict: 'key' });
     } catch (logErr) {
       console.error('Aviso ao gravar histórico da troca:', logErr);
     }
@@ -1303,36 +1501,54 @@ export const api = {
   },
 
   payOrder: async (orderId: number, amount: number, method: string, tendered?: number, change?: number) => {
-    // Prevent double payments
-    const { data: order } = await supabase.from('orders').select('status').eq('id', orderId).single();
-    if (order?.status === 'paid') return { success: true };
-
+    await assertCashierIsOpen();
+    // Claim atômico: só fecha se a comanda ainda estiver 'open' (bloqueia pagamento duplo e comanda cancelada!)
     const employee_id = localStorage.getItem('pos_employee_id');
-    if (amount > 0) {
-      await api.insertTransaction({
-        order_id: orderId,
-        amount,
-        method,
+    const attendant_name = localStorage.getItem('pos_employee_name');
+    const { data: claimedOrder, error: claimErr } = await supabase
+      .from('orders')
+      .update({
+        status: 'paid',
+        closed_at: new Date().toISOString(),
+        receipt_printed: false,
         employee_id: employee_id || null,
-        amount_tendered: tendered,
-        change_amount: change
-      });
+        attendant_name: attendant_name || 'Desconhecido'
+      })
+      .eq('id', orderId)
+      .eq('status', 'open')
+      .select('id');
+    if (claimErr) throw claimErr;
+    if (!claimedOrder || claimedOrder.length === 0) {
+      throw new Error('Esta comanda já foi fechada ou cancelada por outro operador.');
     }
 
-    const attendant_name = localStorage.getItem('pos_employee_name');
-    const { error: updError } = await supabase.from('orders').update({
-      status: 'paid',
-      closed_at: new Date().toISOString(),
-      receipt_printed: false,
-      employee_id: employee_id || null,
-      attendant_name: attendant_name || 'Desconhecido'
-    }).eq('id', orderId);
-    if (updError) throw updError;
+    if (amount > 0) {
+      try {
+        await api.insertTransaction({
+          order_id: orderId,
+          amount,
+          method,
+          employee_id: employee_id || null,
+          amount_tendered: tendered,
+          change_amount: change
+        });
+      } catch (txErr) {
+        // Reverte para 'open' se falhar ao gravar a transação
+        await supabase.from('orders').update({ status: 'open', closed_at: null }).eq('id', orderId);
+        throw txErr;
+      }
+    }
 
     return { success: true };
   },
 
   payPartialOrder: async (orderId: number, entries: Array<{ amount: number; method: string; tendered?: number; change?: number }>) => {
+    await assertCashierIsOpen();
+    const { data: order } = await supabase.from('orders').select('status').eq('id', orderId).maybeSingle();
+    if (!order || order.status !== 'open') {
+      throw new Error('Esta comanda já foi fechada ou cancelada. Não é possível registrar pagamento parcial.');
+    }
+
     const employee_id = localStorage.getItem('pos_employee_id');
     for (const entry of entries) {
       if (entry.amount <= 0) continue;
@@ -1349,38 +1565,85 @@ export const api = {
     // Set conference_print_requested to true so printer outputs the updated conference with partial payment
     const { error: updError } = await supabase.from('orders').update({
       conference_print_requested: true
-    }).eq('id', orderId);
+    }).eq('id', orderId).eq('status', 'open');
 
     if (updError) throw updError;
     return { success: true };
   },
 
   paySplitOrder: async (orderId: number, entries: Array<{ amount: number; method: string; tendered?: number; change?: number }>) => {
-    // Prevent double payments
-    const { data: order } = await supabase.from('orders').select('status').eq('id', orderId).single();
-    if (order?.status === 'paid') return { success: true };
-
+    await assertCashierIsOpen();
     const employee_id = localStorage.getItem('pos_employee_id');
-    for (const entry of entries) {
-      if (entry.amount <= 0) continue;
-      await api.insertTransaction({
-        order_id: orderId,
-        amount: entry.amount,
-        method: entry.method,
-        employee_id: employee_id || null,
-        amount_tendered: entry.tendered,
-        change_amount: entry.change
-      });
-    }
     const attendant_name = localStorage.getItem('pos_employee_name');
-    const { error: updError } = await supabase.from('orders').update({
-      status: 'paid',
-      closed_at: new Date().toISOString(),
-      receipt_printed: false,
-      employee_id: employee_id || null,
-      attendant_name: attendant_name || 'Desconhecido'
-    }).eq('id', orderId);
-    if (updError) throw updError;
+    // Claim atômico da comanda aberta (bloqueia fechamento simultâneo por 2 operadores e comanda cancelada!)
+    const { data: claimedOrder, error: claimErr } = await supabase
+      .from('orders')
+      .update({
+        status: 'paid',
+        closed_at: new Date().toISOString(),
+        receipt_printed: false,
+        employee_id: employee_id || null,
+        attendant_name: attendant_name || 'Desconhecido'
+      })
+      .eq('id', orderId)
+      .eq('status', 'open')
+      .select('id');
+    if (claimErr) throw claimErr;
+    if (!claimedOrder || claimedOrder.length === 0) {
+      throw new Error('Esta comanda já foi fechada ou cancelada por outro operador.');
+    }
+
+    const insertedTxIds: number[] = [];
+    try {
+      for (const entry of entries) {
+        if (entry.amount <= 0) continue;
+        const basePayload: any = {
+          order_id: orderId,
+          amount: entry.amount,
+          method: entry.method,
+          employee_id: employee_id || null
+        };
+        const fullPayload: any = { ...basePayload };
+        if (entry.tendered !== undefined && entry.tendered > 0) fullPayload.amount_tendered = entry.tendered;
+        if (entry.change !== undefined && entry.change > 0) fullPayload.change_amount = entry.change;
+
+        let { data: insertedTx, error: insErr } = await supabase
+          .from('transactions')
+          .insert(fullPayload)
+          .select('id')
+          .single();
+
+        // Fallback por parcela caso a tabela transactions ainda não tenha as colunas amount_tendered/change_amount
+        if (insErr && (fullPayload.amount_tendered !== undefined || fullPayload.change_amount !== undefined)) {
+          const msg = `${insErr.message || ''} ${insErr.details || ''}`.toLowerCase();
+          if (insErr.code === 'PGRST204' || msg.includes('amount_tendered') || msg.includes('change_amount') || msg.includes('column')) {
+            const retry = await supabase
+              .from('transactions')
+              .insert(basePayload)
+              .select('id')
+              .single();
+            insertedTx = retry.data;
+            insErr = retry.error;
+          }
+        }
+
+        if (insErr || !insertedTx?.id) {
+          throw insErr || new Error('Falha ao gravar transação do pagamento.');
+        }
+        insertedTxIds.push(insertedTx.id);
+      }
+    } catch (txErr) {
+      // Rollback completo: remove eventuais transações já gravadas e devolve a comanda para 'open'
+      for (const txId of insertedTxIds) {
+        try {
+          await supabase.from('transactions').delete().eq('id', txId);
+        } catch (rbErr) {
+          console.error('Aviso rollback transação:', txId, rbErr);
+        }
+      }
+      await supabase.from('orders').update({ status: 'open', closed_at: null }).eq('id', orderId);
+      throw txErr;
+    }
     return { success: true };
   },
 
@@ -1399,6 +1662,16 @@ export const api = {
     const { data: order } = await supabase.from('orders').select('status, id').eq('id', orderId).single();
     if (!order || order.status !== 'open') throw new Error('Comanda não encontrada ou já encerrada.');
 
+    // Bloqueia cancelar se já existe dinheiro pago (pagamento parcial) nesta comanda!
+    const { data: existingTxs } = await supabase
+      .from('transactions')
+      .select('id, amount')
+      .eq('order_id', orderId);
+    const totalPaid = (existingTxs || []).reduce((s: number, t: any) => s + Number(t.amount || 0), 0);
+    if (totalPaid > 0.01) {
+      throw new Error(`Esta comanda já possui R$ ${totalPaid.toFixed(2)} em pagamentos parciais! Use "Quitar / Fechar Conta" em vez de cancelar.`);
+    }
+
     if (returnActiveItemsToStock) {
       const { data: itemsToReturn } = await supabase
         .from('order_items')
@@ -1411,12 +1684,15 @@ export const api = {
         await supabase.from('order_item_modifiers').delete().eq('order_item_id', it.id);
         await supabase.from('order_items').delete().eq('id', it.id).eq('order_id', orderId);
       }
+    } else {
+      // Marca itens restantes como printed: true para não saírem na cozinha após cancelar a comanda
+      await supabase.from('order_items').update({ printed: true }).eq('order_id', orderId).eq('printed', false);
     }
 
     const { error } = await supabase.from('orders').update({
       status: 'cancelled',
       closed_at: new Date().toISOString(),
-    }).eq('id', orderId);
+    }).eq('id', orderId).eq('status', 'open');
     if (error) throw error;
     return { success: true };
   },
@@ -1428,42 +1704,51 @@ export const api = {
   },
 
   getEmployeeSalesRanking: async (startDate?: string, endDate?: string) => {
-    // 1. Get all employees to have a base list and their IDs for the "Detalhes" button
     const { data: employees, error: empError } = await supabase.from('employees').select('id, name');
     if (empError) throw empError;
 
-    // 2. Get all order_items in the period
-    let query = supabase.from('order_items').select('quantity, price_at_time, attendant_name, orders!inner(created_at)');
-    
-    if (startDate) query = query.gte('orders.created_at', startDate);
-    if (endDate) query = query.lte('orders.created_at', endDate);
-    
-    const { data: items, error: itemsError } = await query;
-    if (itemsError) throw itemsError;
+    // Paginado (>1.000 itens) e excluindo comandas canceladas e mesas de teste (6,7)
+    const items = await fetchAllRows<any>((from, to) => {
+      let q = supabase
+        .from('order_items')
+        .select('quantity, price_at_time, attendant_name, orders!inner(created_at, status)')
+        .neq('orders.status', 'cancelled')
+        .not('order_id', 'in', '(6,7)')
+        .range(from, to);
+      if (startDate) q = q.gte('orders.created_at', startDate);
+      if (endDate) q = q.lte('orders.created_at', endDate);
+      return q;
+    });
 
-    // 3. Aggregate
     const salesByAttendant: Record<string, { totalAmount: number, itemsCount: number, emp: any }> = {};
-    
+    const firstNameMap: Record<string, string> = {};
+
     for (const emp of employees || []) {
       salesByAttendant[emp.name] = { totalAmount: 0, itemsCount: 0, emp };
+      const first = String(emp.name || '').trim().split(' ')[0].toLowerCase();
+      if (first && !firstNameMap[first]) firstNameMap[first] = emp.name;
     }
 
-    for (const item of items || []) {
-      const name = item.attendant_name || 'Desconhecido';
-      // Ignore refund records (Estorno: ...) in the name
-      if (name.includes('Estorno')) continue;
-      
-      if (!salesByAttendant[name]) {
-        salesByAttendant[name] = { totalAmount: 0, itemsCount: 0, emp: { id: null, name } };
+    for (const item of items) {
+      const rawName = (item.attendant_name || 'Desconhecido').trim();
+      if (rawName.toLowerCase().includes('estorno')) continue;
+
+      // Mapeia primeiro nome (ex: de trocas antigas) de volta ao funcionário completo para não duplicar no ranking
+      const resolvedName = salesByAttendant[rawName]
+        ? rawName
+        : (firstNameMap[rawName.toLowerCase()] || rawName);
+
+      if (!salesByAttendant[resolvedName]) {
+        salesByAttendant[resolvedName] = { totalAmount: 0, itemsCount: 0, emp: { id: null, name: resolvedName } };
       }
-      
-      salesByAttendant[name].itemsCount += item.quantity;
-      salesByAttendant[name].totalAmount += (item.quantity * item.price_at_time);
+
+      salesByAttendant[resolvedName].itemsCount += Number(item.quantity || 0);
+      salesByAttendant[resolvedName].totalAmount += (Number(item.quantity || 0) * Number(item.price_at_time || 0));
     }
 
     return Object.values(salesByAttendant)
-      .filter(r => r.itemsCount > 0 || r.emp.id !== null) // Keep employees with 0 sales, or unknown with sales
-      .sort((a, b) => b.totalAmount - a.totalAmount); // Sort desc
+      .filter(r => r.itemsCount > 0 || r.emp.id !== null)
+      .sort((a, b) => b.totalAmount - a.totalAmount);
   },
 
   getEmployeeHistory: async (employeeId: string, startDate?: string, endDate?: string) => {
@@ -1486,54 +1771,70 @@ export const api = {
   },
 
   getGeneralHistory: async (startDate?: string, endDate?: string) => {
-    // Orders — fetch all (frontend filters by closed_at/created_at per view). Exclude test orders.
-    let oq = supabase.from('orders').select('*, waiter:employees(name), items:order_items(*, products(name))').order('created_at', { ascending: false }).not('id', 'in', '(6,7)');
+    // 1. Cashier sessions (paginado)
+    const rawSessions = await fetchAllRows<any>((from, to) => {
+      let cq = supabase.from('cashier_sessions').select('*').order('opened_at', { ascending: false }).range(from, to);
+      if (startDate) cq = cq.gte('opened_at', startDate);
+      if (endDate) cq = cq.lte('opened_at', endDate);
+      return cq;
+    });
 
-    // Cashier sessions
-    let cq = supabase.from('cashier_sessions').select('*').order('opened_at', { ascending: false });
-    if (startDate) cq = cq.gte('opened_at', startDate);
-    if (endDate) cq = cq.lte('opened_at', endDate);
-
-    // Fixed pulseiras (employees + customers) — excluded from cashier stats
-    const fq1 = supabase.from('employees').select('fixed_pulseira').not('fixed_pulseira', 'is', null);
-    const fq2 = supabase.from('customers').select('fixed_pulseira').not('fixed_pulseira', 'is', null);
-
-    const [ordersRes, cashierRes, fixedEmpsRes, fixedCustsRes] = await Promise.all([oq, cq, fq1, fq2]);
-    if (ordersRes.error) throw ordersRes.error;
-    if (cashierRes.error) throw cashierRes.error;
-
-    // Transactions: estende a janela final até o maior closed_at das sessões do período
-    // para que sessões que viram a meia-noite (ex: 20h às 03h) não percam vendas da madrugada!
+    // 2. Estende janela final até maior closed_at das sessões do período (para viradas de meia-noite 20h->03h)
     let effectiveTxEnd = endDate;
-    if (endDate && cashierRes.data && cashierRes.data.length > 0) {
+    if (endDate && rawSessions.length > 0) {
       let maxEndMs = new Date(endDate).getTime();
-      for (const s of cashierRes.data) {
+      for (const s of rawSessions) {
         const sEndMs = s.closed_at ? new Date(s.closed_at).getTime() : Date.now();
         if (sEndMs > maxEndMs) maxEndMs = sEndMs;
       }
       effectiveTxEnd = new Date(maxEndMs).toISOString();
     }
 
-    let tq = supabase.from('transactions').select('*').order('created_at', { ascending: false }).not('order_id', 'in', '(6,7)');
-    if (startDate) tq = tq.gte('created_at', startDate);
-    if (effectiveTxEnd) tq = tq.lte('created_at', effectiveTxEnd);
-    const transactionsRes = await tq;
-    if (transactionsRes.error) throw transactionsRes.error;
+    // 3. Orders (filtrado por período quando informado + paginado >1.000 linhas!) + Transactions (paginado!) + Fixed pulseiras
+    const [ordersData, transactionsData, fixedEmpsRes, fixedCustsData] = await Promise.all([
+      fetchAllRows<any>((from, to) => {
+        let oq = supabase
+          .from('orders')
+          .select('*, waiter:employees(name), items:order_items(*, products(name))')
+          .order('created_at', { ascending: false })
+          .not('id', 'in', '(6,7)')
+          .range(from, to);
+        if (startDate) {
+          oq = oq.or(`created_at.gte.${startDate},closed_at.gte.${startDate}`);
+        }
+        return oq;
+      }),
+      fetchAllRows<any>((from, to) => {
+        let tq = supabase
+          .from('transactions')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .not('order_id', 'in', '(6,7)')
+          .range(from, to);
+        if (startDate) tq = tq.gte('created_at', startDate);
+        if (effectiveTxEnd) tq = tq.lte('created_at', effectiveTxEnd);
+        return tq;
+      }),
+      supabase.from('employees').select('fixed_pulseira').not('fixed_pulseira', 'is', null),
+      fetchAllRows<any>((from, to) =>
+        supabase.from('customers').select('fixed_pulseira').not('fixed_pulseira', 'is', null).range(from, to)
+      )
+    ]);
 
     const fixedPulseiras = new Set([
       ...(fixedEmpsRes.data || []).map((e: any) => e.fixed_pulseira),
-      ...(fixedCustsRes.data || []).map((c: any) => c.fixed_pulseira),
+      ...(fixedCustsData || []).map((c: any) => c.fixed_pulseira),
     ]);
 
-    // Enriquecer cashier_sessions com metadados de auditoria (faltas/sobras/sangrias) salvos em settings
-    const rawSessions = cashierRes.data || [];
+    // Enriquecer cashier_sessions com metadados de auditoria (em lotes de 100 chaves para evitar URL gigante)
     const sessionKeys = rawSessions.map((s: any) => `cashier_meta_${s.id}`);
     let metaMap: Record<string, any> = {};
-    if (sessionKeys.length > 0) {
+    for (let i = 0; i < sessionKeys.length; i += 100) {
+      const chunk = sessionKeys.slice(i, i + 100);
       const { data: metaRows } = await supabase
         .from('settings')
         .select('key, value')
-        .in('key', sessionKeys);
+        .in('key', chunk);
       (metaRows || []).forEach((row: any) => {
         try {
           metaMap[row.key] = JSON.parse(row.value || '{}');
@@ -1545,9 +1846,14 @@ export const api = {
 
     const enrichedSessions = rawSessions.map((s: any) => {
       const meta = metaMap[`cashier_meta_${s.id}`] || {};
+      const movs: any[] = Array.isArray(meta.movements) ? meta.movements : [];
+      const liveSangrias = movs.filter(m => m.type === 'sangria').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+      const liveSupplies = movs.filter(m => m.type === 'suprimento').reduce((acc, m) => acc + Number(m.amount || 0), 0);
       return {
         ...s,
         ...meta,
+        total_sangrias: meta.total_sangrias ?? parseFloat(liveSangrias.toFixed(2)),
+        total_supplies: meta.total_supplies ?? parseFloat(liveSupplies.toFixed(2)),
         id: s.id,
         opened_at: s.opened_at,
         closed_at: s.closed_at,
@@ -1561,21 +1867,21 @@ export const api = {
     });
 
     return {
-      orders: ordersRes.data || [],
-      transactions: transactionsRes.data || [],
+      orders: ordersData,
+      transactions: transactionsData,
       cashier_sessions: enrichedSessions,
       fixedPulseiras: [...fixedPulseiras]
     };
   },
 
-  // Stats
+  // Stats (paginado para nunca truncar em 1.000 transações no Mês/Ano!)
   getStats: async (period: 'daily' | 'weekly' | 'monthly' | 'yearly' = 'daily') => {
     const startDate = new Date();
     startDate.setHours(0, 0, 0, 0);
 
     if (period === 'weekly') {
       const day = startDate.getDay();
-      const diff = startDate.getDate() - day + (day === 0 ? -6 : 1); // Adjust for Monday as start of week
+      const diff = startDate.getDate() - day + (day === 0 ? -6 : 1);
       startDate.setDate(diff);
     } else if (period === 'monthly') {
       startDate.setDate(1);
@@ -1583,17 +1889,17 @@ export const api = {
       startDate.setMonth(0, 1);
     }
 
-    // Hardcode exclusion of test orders from transactions query to fix revenue
-    const { data: txData } = await supabase
-      .from('transactions')
-      .select('amount, order_id')
-      .gte('created_at', startDate.toISOString())
-      .not('order_id', 'in', '(6,7)');
-    const totalRevenue = txData ? txData.reduce((acc, tx) => acc + Number(tx.amount), 0) : 0;
+    const txData = await fetchAllRows<any>((from, to) =>
+      supabase
+        .from('transactions')
+        .select('amount, order_id')
+        .gte('created_at', startDate.toISOString())
+        .not('order_id', 'in', '(6,7)')
+        .range(from, to)
+    );
+    const totalRevenue = txData.reduce((acc, tx) => acc + Number(tx.amount), 0);
 
     const { count: openOrdersCount } = await supabase.from('orders').select('*', { count: 'exact', head: true }).eq('status', 'open').not('id', 'in', '(6,7)');
-
-    // Contar fechadas no período para o ticket médio (ou todos do período)
     const { count: paidOrdersCount } = await supabase.from('orders').select('*', { count: 'exact', head: true }).eq('status', 'paid').gte('closed_at', startDate.toISOString()).not('id', 'in', '(6,7)');
 
     return {
@@ -1603,11 +1909,16 @@ export const api = {
     };
   },
 
-  // Settings
+  // Settings (filtra fora metadados internos por comanda/sessão para nunca bater no limite de 1.000 linhas!)
   getSettings: async () => {
-    const { data, error } = await supabase.from('settings').select('*');
+    const { data, error } = await supabase
+      .from('settings')
+      .select('*')
+      .not('key', 'like', 'order_%')
+      .not('key', 'like', 'cashier_meta_%')
+      .not('key', 'like', 'print_cancel_%');
     if (error) throw error;
-    const settingsObj = data.reduce((acc: any, curr: any) => {
+    const settingsObj = (data || []).reduce((acc: any, curr: any) => {
       acc[curr.key] = curr.value;
       return acc;
     }, {});
@@ -1765,8 +2076,11 @@ export const api = {
   },
 
   openCashier: async (initialBalance: number, divergenceNote?: string) => {
-    const { data: openSession } = await supabase.from('cashier_sessions').select('*').eq('status', 'open').maybeSingle();
-    if (openSession) throw new Error("O caixa já está aberto!");
+    const { data: openSessions } = await supabase
+      .from('cashier_sessions')
+      .select('id')
+      .eq('status', 'open');
+    if (openSessions && openSessions.length > 0) throw new Error("O caixa já está aberto!");
 
     // Buscar saldo deixado na gaveta no último fechamento para validação
     const { data: lastSession } = await supabase
@@ -1789,6 +2103,17 @@ export const api = {
       .select()
       .single();
     if (error) throw error;
+
+    // Proteção contra abertura simultânea em 2 aparelhos: se surgiram 2 sessões abertas juntas, remove a mais nova (perdedora)
+    const { data: verifyOpen } = await supabase
+      .from('cashier_sessions')
+      .select('id')
+      .eq('status', 'open')
+      .order('id', { ascending: true });
+    if (verifyOpen && verifyOpen.length > 1 && verifyOpen[0].id !== data.id) {
+      await supabase.from('cashier_sessions').delete().eq('id', data.id);
+      throw new Error('O caixa acabou de ser aberto em outro aparelho!');
+    }
 
     // Persistir auditoria de abertura (e tentar colunas nativas se existirem)
     const openingMeta = {
@@ -1932,13 +2257,24 @@ export const api = {
       status: 'closed'
     };
 
+    // Re-lê meta mais recente imediatamente antes de gravar para nunca apagar uma sangria concorrente
+    const freshMeta = await api._getCashierMeta(currentSession.id);
+    const mergedMovements = Array.isArray(freshMeta.movements) && freshMeta.movements.length > movements.length
+      ? freshMeta.movements
+      : movements;
+    const finalTotalSupplies = mergedMovements.filter(m => m.type === 'suprimento').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+    const finalTotalSangrias = mergedMovements.filter(m => m.type === 'sangria').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+    const finalExpectedClosingCash = parseFloat((initialBalance + finalTotalSupplies + totalCashSales - finalTotalSangrias).toFixed(2));
+    const finalClosingDiff = parseFloat((countedClosingCash - finalExpectedClosingCash).toFixed(2));
+
     const fullAuditMeta = {
-      ...meta,
-      total_supplies: parseFloat(totalSupplies.toFixed(2)),
-      total_sangrias: parseFloat(totalSangrias.toFixed(2)),
-      expected_closing_cash: expectedClosingCash,
+      ...freshMeta,
+      movements: mergedMovements,
+      total_supplies: parseFloat(finalTotalSupplies.toFixed(2)),
+      total_sangrias: parseFloat(finalTotalSangrias.toFixed(2)),
+      expected_closing_cash: finalExpectedClosingCash,
       counted_closing_cash: countedClosingCash,
-      closing_difference: closingDifference,
+      closing_difference: finalClosingDiff,
       closing_divergence_note: closingDivergenceNote,
       closing_withdrawal: closingWithdrawal,
       total_pix_sales: parseFloat(totalPixSales.toFixed(2)),
@@ -1949,25 +2285,25 @@ export const api = {
       closed_by: closedBy
     };
 
-    await api._saveCashierMeta(currentSession.id, fullAuditMeta);
-
+    // Fecha a sessão atomicamente (.eq('status', 'open')) para evitar duplo fechamento concorrente
     let savedSession = null;
     try {
       const { data: closedSession, error } = await supabase.from('cashier_sessions').update({
         ...updateBase,
+        amortization: parseFloat((finalTotalSangrias + closingWithdrawal).toFixed(2)),
         total_pix_sales: parseFloat(totalPixSales.toFixed(2)),
         total_debit_sales: parseFloat(totalDebitSales.toFixed(2)),
         total_credit_sales: parseFloat(totalCreditSales.toFixed(2)),
         total_revenue: parseFloat(totalRevenue.toFixed(2)),
-        expected_closing_cash: expectedClosingCash,
+        expected_closing_cash: finalExpectedClosingCash,
         counted_closing_cash: countedClosingCash,
-        closing_difference: closingDifference,
+        closing_difference: finalClosingDiff,
         closing_divergence_note: closingDivergenceNote,
         closing_withdrawal: closingWithdrawal,
-        total_supplies: parseFloat(totalSupplies.toFixed(2)),
-        total_sangrias: parseFloat(totalSangrias.toFixed(2)),
+        total_supplies: parseFloat(finalTotalSupplies.toFixed(2)),
+        total_sangrias: parseFloat(finalTotalSangrias.toFixed(2)),
         closed_by: closedBy
-      }).eq('id', currentSession.id).select().single();
+      }).eq('id', currentSession.id).eq('status', 'open').select().maybeSingle();
 
       if (!error && closedSession) {
         savedSession = closedSession;
@@ -1977,10 +2313,19 @@ export const api = {
     }
 
     if (!savedSession) {
-      const { data: fbSession, error: fbErr } = await supabase.from('cashier_sessions').update(updateBase).eq('id', currentSession.id).select().single();
+      const { data: fbSession, error: fbErr } = await supabase
+        .from('cashier_sessions')
+        .update({ ...updateBase, amortization: parseFloat((finalTotalSangrias + closingWithdrawal).toFixed(2)) })
+        .eq('id', currentSession.id)
+        .eq('status', 'open')
+        .select()
+        .maybeSingle();
       if (fbErr) throw fbErr;
+      if (!fbSession) throw new Error('Este caixa já foi fechado por outro operador.');
       savedSession = fbSession;
     }
+
+    await api._saveCashierMeta(currentSession.id, fullAuditMeta);
 
     return {
       success: true,
@@ -1993,7 +2338,7 @@ export const api = {
         status: savedSession.status,
         initial_balance: initialBalance,
         total_cash_sales: parseFloat(totalCashSales.toFixed(2)),
-        amortization: totalAmortization,
+        amortization: parseFloat((finalTotalSangrias + closingWithdrawal).toFixed(2)),
         final_balance: finalDrawerBalance
       }
     };
@@ -2019,16 +2364,21 @@ export const api = {
       return { success: false, error: 'PIN Incorreto ou bloqueio por muitas tentativas.' };
     }
 
-    // 2. Fetch the corresponding Employee to get Role and Name
+    // 2. Fetch the corresponding Employee to get Role, Name and Active status
     const { data: empData, error: empError } = await supabase
       .from('employees')
-      .select('role, name, id, current_device_id')
+      .select('role, name, id, current_device_id, active')
       .eq('auth_id', authData.user?.id)
       .single();
 
     if (empError || !empData) {
       await supabase.auth.signOut();
       return { success: false, error: 'Usuário não encontrado nos registros do sistema.' };
+    }
+
+    if (empData.active === false) {
+      await supabase.auth.signOut();
+      return { success: false, error: 'Esta conta está bloqueada. Fale com o gerente.' };
     }
 
     // 3. Multi-device Exclusivity Check
@@ -2052,9 +2402,12 @@ export const api = {
     };
   },
 
-  logout: async (employeeId?: string) => {
+  logout: async (employeeId?: string, deviceId?: string) => {
     if (employeeId) {
-      await supabase.from('employees').update({ current_device_id: null }).eq('id', employeeId);
+      // Só zera current_device_id se pertencer a ESTE dispositivo (evita derrubar a sessão do novo aparelho!)
+      let q = supabase.from('employees').update({ current_device_id: null }).eq('id', employeeId);
+      if (deviceId) q = q.eq('current_device_id', deviceId);
+      await q;
     }
     await supabase.auth.signOut();
   },
@@ -2143,17 +2496,26 @@ export const api = {
   },
 
   // Purchase Orders
-  // Expenses / DRE
+  // Expenses / DRE (usa data local YYYY-MM-DD para não puxar 1 dia extra em UTC-3!)
   getExpenses: async (startDate?: string, endDate?: string) => {
-    let q = supabase.from('expenses').select('*').order('expense_date', { ascending: false }).order('created_at', { ascending: false });
-    if (startDate) q = q.gte('expense_date', startDate.split('T')[0]);
-    if (endDate) q = q.lte('expense_date', endDate.split('T')[0]);
-    const { data, error } = await q;
-    if (error) {
+    try {
+      const startDay = startDate ? toLocalDateStr(startDate) : undefined;
+      const endDay = endDate ? toLocalDateStr(endDate) : undefined;
+      return await fetchAllRows<any>((from, to) => {
+        let q = supabase
+          .from('expenses')
+          .select('*')
+          .order('expense_date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .range(from, to);
+        if (startDay) q = q.gte('expense_date', startDay);
+        if (endDay) q = q.lte('expense_date', endDay);
+        return q;
+      });
+    } catch (error) {
       console.error('getExpenses Error (Tabela pode nao existir ainda):', error);
       return [];
     }
-    return data || [];
   },
 
   addExpense: async (expense: { description: string, category: string, amount: number, expense_date: string }) => {
@@ -2169,31 +2531,46 @@ export const api = {
   },
 
   getDRE: async (startDate: string, endDate: string) => {
-    // 1. Revenue (Transactions — exclui pedidos de teste 6,7)
-    const { data: txs } = await supabase
-      .from('transactions')
-      .select('amount')
-      .not('order_id', 'in', '(6,7)')
-      .gte('created_at', startDate)
-      .lte('created_at', endDate);
-    const revenue = (txs || []).reduce((acc, tx) => acc + Number(tx.amount), 0);
+    // 1. Revenue (Transactions — paginado >1.000 linhas e exclui pedidos de teste 6,7)
+    const [txs, items, purchases, expenses] = await Promise.all([
+      fetchAllRows<any>((from, to) =>
+        supabase
+          .from('transactions')
+          .select('amount')
+          .not('order_id', 'in', '(6,7)')
+          .gte('created_at', startDate)
+          .lte('created_at', endDate)
+          .range(from, to)
+      ),
+      // 2. CMV (paginado >1.000 linhas! Antes cortava em 1.000 e inflava o lucro no DRE mensal!)
+      fetchAllRows<any>((from, to) =>
+        supabase
+          .from('order_items')
+          .select('quantity, cost_at_time, orders!inner(status, closed_at)')
+          .eq('orders.status', 'paid')
+          .not('order_id', 'in', '(6,7)')
+          .gte('orders.closed_at', startDate)
+          .lte('orders.closed_at', endDate)
+          .range(from, to)
+      ),
+      // 3. Purchases (paginado)
+      fetchAllRows<any>((from, to) =>
+        supabase
+          .from('purchase_orders')
+          .select('total_amount')
+          .gte('created_at', startDate)
+          .lte('created_at', endDate)
+          .range(from, to)
+      ),
+      // 4. Expenses
+      api.getExpenses(startDate, endDate)
+    ]);
 
-    // 2. CMV (Cost of goods sold) - from order_items in paid orders (exclui pedidos de teste 6,7)
-    const { data: items } = await supabase.from('order_items').select('quantity, cost_at_time, orders!inner(status, closed_at)')
-      .eq('orders.status', 'paid')
-      .not('order_id', 'in', '(6,7)')
-      .gte('orders.closed_at', startDate)
-      .lte('orders.closed_at', endDate);
-    const cmv = (items || []).reduce((acc, item) => acc + (Number(item.quantity) * Number(item.cost_at_time)), 0);
-
-    // 3. Purchases
-    const { data: purchases } = await supabase.from('purchase_orders').select('total_amount').gte('created_at', startDate).lte('created_at', endDate);
-    const totalPurchases = (purchases || []).reduce((acc, p) => acc + Number(p.total_amount), 0);
-
-    // 4. Expenses (Employees, Operational, Others)
-    const expenses = await api.getExpenses(startDate, endDate);
-    const employeesExpense = expenses.filter(e => e.category === 'funcionario').reduce((acc, e) => acc + Number(e.amount), 0);
-    const operationalExpense = expenses.filter(e => e.category !== 'funcionario').reduce((acc, e) => acc + Number(e.amount), 0);
+    const revenue = txs.reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+    const cmv = items.reduce((acc, item) => acc + (Number(item.quantity || 0) * Number(item.cost_at_time || 0)), 0);
+    const totalPurchases = purchases.reduce((acc, p) => acc + Number(p.total_amount || 0), 0);
+    const employeesExpense = expenses.filter(e => e.category === 'funcionario').reduce((acc, e) => acc + Number(e.amount || 0), 0);
+    const operationalExpense = expenses.filter(e => e.category !== 'funcionario').reduce((acc, e) => acc + Number(e.amount || 0), 0);
 
     return {
       revenue,
@@ -2206,25 +2583,27 @@ export const api = {
   },
 
   getPurchaseOrders: async () => {
-    const { data: orders, error } = await supabase
-      .from('purchase_orders')
-      .select(`
-        *,
-        suppliers (name)
-      `)
-      .order('created_at', { ascending: false });
-
-    if (error) throw error;
+    const orders = await fetchAllRows<any>((from, to) =>
+      supabase
+        .from('purchase_orders')
+        .select(`
+          *,
+          suppliers (name)
+        `)
+        .order('created_at', { ascending: false })
+        .range(from, to)
+    );
 
     if (!orders || orders.length === 0) return [];
 
     const orderIds = orders.map(o => o.id);
-    const { data: items, error: itemsError } = await supabase
-      .from('purchase_order_items')
-      .select(`*, products (name, unit)`)
-      .in('purchase_order_id', orderIds);
-
-    if (itemsError) throw itemsError;
+    const items = await fetchAllRows<any>((from, to) =>
+      supabase
+        .from('purchase_order_items')
+        .select(`*, products (name, unit)`)
+        .in('purchase_order_id', orderIds)
+        .range(from, to)
+    );
 
     return orders.map((order: any) => ({
       ...order,
@@ -2454,19 +2833,22 @@ export const api = {
 
       const bottleVolume = parseBrNumber(item.bottle_volume_ml) || parseBrNumber(product.bottle_volume_ml) || 0;
       const totalNewBottles = Math.floor(finalStock);
+      // Não grava bottle_volume_ml=1000 em insumos controlados em g/ml puros sem embalagem,
+      // pois isso quebraria a conversão kg->g / L->ml na 2ª compra!
+      const isPureWeightOrMl = !hasContainerVol && (prodUnit === 'g' || prodUnit === 'ml');
 
       let updateData: any = {
         stock: finalStock,
         cost_price: newCost
       };
 
-      if (isLiquidOrBottle) {
+      if (isLiquidOrBottle && !isPureWeightOrMl) {
         updateData.stock_bottles = totalNewBottles;
         if (bottleVolume > 0) {
           updateData.bottle_volume_ml = bottleVolume;
           updateData.unit_conversion_factor = bottleVolume;
         }
-      } else if (bottleVolume > 0) {
+      } else if (bottleVolume > 0 && !isPureWeightOrMl) {
         updateData.bottle_volume_ml = bottleVolume;
         updateData.unit_conversion_factor = bottleVolume;
       }
@@ -2587,12 +2969,43 @@ export const api = {
     return { success: true };
   },
 
-  // Merge: move all items from sourcePulseira into targetOrderId, then cancel source
+  // Auxiliar interno: migra swaps, descontos e estornos de uma comanda para outra (merge/transfer)
+  _migrateOrderMetadata: async (sourceOrderId: number, targetOrderId: number) => {
+    try {
+      const [srcSwaps, dstSwaps, srcDiscounts, dstDiscounts, srcRefunds, dstRefunds] = await Promise.all([
+        api.getOrderSwaps(sourceOrderId),
+        api.getOrderSwaps(targetOrderId),
+        api.getOrderItemDiscounts(sourceOrderId),
+        api.getOrderItemDiscounts(targetOrderId),
+        api.getOrderRefunds(sourceOrderId),
+        api.getOrderRefunds(targetOrderId),
+      ]);
+      if (srcSwaps.length > 0) {
+        await supabase.from('settings').upsert({ key: `order_swaps_${targetOrderId}`, value: JSON.stringify([...dstSwaps, ...srcSwaps]) }, { onConflict: 'key' });
+        await supabase.from('settings').delete().eq('key', `order_swaps_${sourceOrderId}`);
+      }
+      if (srcDiscounts.length > 0) {
+        await supabase.from('settings').upsert({ key: `order_discounts_${targetOrderId}`, value: JSON.stringify([...dstDiscounts, ...srcDiscounts]) }, { onConflict: 'key' });
+        await supabase.from('settings').delete().eq('key', `order_discounts_${sourceOrderId}`);
+      }
+      if (srcRefunds.length > 0) {
+        await supabase.from('settings').upsert({ key: `order_refunds_${targetOrderId}`, value: JSON.stringify([...dstRefunds, ...srcRefunds]) }, { onConflict: 'key' });
+        await supabase.from('settings').delete().eq('key', `order_refunds_${sourceOrderId}`);
+      }
+    } catch (e) {
+      console.error('Aviso ao migrar metadados da comanda:', e);
+    }
+  },
+
+  // Merge: move all items AND partial transactions AND metadata from sourcePulseira into targetOrderId, then cancel source
   mergeOrder: async (sourcePulseira: string, targetOrderId: number) => {
+    const clean = String(sourcePulseira || '').trim();
+    const digits = clean.replace(/\D/g, '');
+    const padded = digits ? digits.padStart(4, '0') : clean;
     const { data: sourceOrder, error: srcError } = await supabase
       .from('orders')
       .select('id')
-      .eq('pulseira', sourcePulseira)
+      .or(`pulseira.eq.${clean},pulseira.eq.${padded}`)
       .eq('status', 'open')
       .maybeSingle();
 
@@ -2606,6 +3019,15 @@ export const api = {
       .eq('order_id', sourceOrder.id);
     if (moveError) throw moveError;
 
+    // Move pagamentos parciais já feitos na comanda de origem para NÃO cobrar o cliente duas vezes!
+    const { error: txMoveErr } = await supabase
+      .from('transactions')
+      .update({ order_id: targetOrderId })
+      .eq('order_id', sourceOrder.id);
+    if (txMoveErr) throw txMoveErr;
+
+    await api._migrateOrderMetadata(sourceOrder.id, targetOrderId);
+
     const { error: cancelError } = await supabase
       .from('orders')
       .update({ status: 'cancelled', closed_at: new Date().toISOString() })
@@ -2615,7 +3037,7 @@ export const api = {
     return { success: true };
   },
 
-  // Transfer: move items from current order to a fixed customer's order (create dest if needed)
+  // Transfer: move items + transactions + metadata from current order to a fixed customer's order (create dest if needed)
   transferOrder: async (sourceOrderId: number, destPulseira: string) => {
     const padded = destPulseira.replace(/\D/g, '').padStart(4, '0');
 
@@ -2637,6 +3059,9 @@ export const api = {
         employee_id: employee_id || null,
         attendant_name: attendant_name || 'Desconhecido'
       };
+      if (owner.type === 'customer') {
+        insertData.customer_id = owner.id;
+      }
       if (owner.type === 'employee') {
         insertData.discount_percentage = (owner as any).discount_percentage;
         insertData.discount_cap = (owner as any).discount_cap;
@@ -2649,11 +3074,18 @@ export const api = {
 
     if (destOrder.id === sourceOrderId) throw new Error('Origem e destino são a mesma comanda.');
 
-    // 3. Move all items
+    // 3. Move all items AND partial transactions AND metadata
     const { error: moveError } = await supabase
       .from('order_items').update({ order_id: destOrder.id })
       .eq('order_id', sourceOrderId);
     if (moveError) throw moveError;
+
+    const { error: txMoveErr } = await supabase
+      .from('transactions').update({ order_id: destOrder.id })
+      .eq('order_id', sourceOrderId);
+    if (txMoveErr) throw txMoveErr;
+
+    await api._migrateOrderMetadata(sourceOrderId, destOrder.id);
 
     // 4. Cancel source order
     const { error: cancelError } = await supabase
@@ -2670,12 +3102,24 @@ export const api = {
     if (error) throw error;
   },
   verifyAdminPin: async (pin: string) => {
-    const { data, error } = await supabase.from('employees').select('id').eq('pin', pin).eq('role', 'admin').limit(1);
+    const { data, error } = await supabase
+      .from('employees')
+      .select('id')
+      .eq('pin', pin)
+      .eq('role', 'admin')
+      .eq('active', true)
+      .limit(1);
     if (error) throw error;
     return data && data.length > 0;
   },
   verifyAdminPinWithName: async (pin: string) => {
-    const { data, error } = await supabase.from('employees').select('id, name').eq('pin', pin).eq('role', 'admin').limit(1);
+    const { data, error } = await supabase
+      .from('employees')
+      .select('id, name')
+      .eq('pin', pin)
+      .eq('role', 'admin')
+      .eq('active', true)
+      .limit(1);
     if (error) throw error;
     if (data && data.length > 0) {
       return { valid: true, name: String(data[0].name || 'Gerente').trim().split(' ')[0] };
@@ -2683,6 +3127,23 @@ export const api = {
     return { valid: false, name: null };
   },
   reopenOrder: async (orderId: number) => {
+    // Impede reabrir se já existir outra comanda aberta na mesma pulseira!
+    const { data: ord, error: ordErr } = await supabase
+      .from('orders')
+      .select('id, pulseira, status')
+      .eq('id', orderId)
+      .single();
+    if (ordErr || !ord) throw new Error('Comanda não encontrada.');
+    if (ord.status === 'open') return;
+    const { data: conflict } = await supabase
+      .from('orders')
+      .select('id')
+      .eq('pulseira', ord.pulseira)
+      .eq('status', 'open')
+      .maybeSingle();
+    if (conflict) {
+      throw new Error(`Já existe uma comanda aberta na pulseira #${ord.pulseira} (ID #${conflict.id}). Feche ou renomeie antes de reabrir.`);
+    }
     const { error } = await supabase.from('orders').update({ status: 'open', closed_at: null }).eq('id', orderId);
     if (error) throw error;
   },
