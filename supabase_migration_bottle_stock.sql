@@ -1,4 +1,11 @@
 -- ============================================================
+-- ⚠️ ATENÇÃO — ARQUIVO LEGADO OBSOLETO — NÃO EXECUTAR!
+-- ============================================================
+-- Este script antigo subtraía mililitros (ex: 1750) da coluna `stock`,
+-- enquanto o sistema em produção armazena `stock` em FRAÇÕES DE GARRAFA
+-- (ex: 0.25, 0.90, 1.554).
+-- Na migração para o Debian, SEMPRE use o pg_dump oficial do banco em produção!
+-- ============================================================
 -- MIGRAÇÃO: Controle de Estoque Duplo para Garrafas
 -- ============================================================
 

@@ -188,14 +188,25 @@ export default function Waiter() {
   };
 
   const handleRefundItem = async (itemId: number, productName: string) => {
-    const pin = window.prompt(`Digite o seu PIN (garçom) para confirmar o ESTORNO de: ${productName}`);
+    const pin = window.prompt(`Digite o seu PIN (garçom/gerente) para confirmar o ESTORNO de: ${productName}`);
     if (!pin) return;
+    const returnToStock = window.confirm(
+      `O produto "${productName}" deve VOLTAR PARA O ESTOQUE?\n\n` +
+      `• OK (Sim): Erro de lançamento ou produto NÃO aberto → devolve ao estoque.\n` +
+      `• Cancelar (Não): Bebida já preparada, quebrada ou cortesia → NÃO devolve ao estoque.`
+    );
     try {
-      await api.refundOrderItem(refundOrderDetails.id, itemId, pin);
-      alert('Estorno realizado com sucesso!');
-      // Reload the order details
-      const order = await api.getOrder(refundOrderDetails.pulseira);
+      await api.refundOrderItem(refundOrderDetails.id, itemId, pin, returnToStock);
+      alert(returnToStock
+        ? '✅ Estorno realizado e produto devolvido ao estoque com sucesso!'
+        : '✅ Estorno realizado com sucesso (mantido fora do estoque).'
+      );
+      const [order, refreshedProds] = await Promise.all([
+        api.getOrder(refundOrderDetails.pulseira),
+        returnToStock ? api.getProducts() : Promise.resolve(null)
+      ]);
       setRefundOrderDetails(order);
+      if (refreshedProds) setProducts(refreshedProds);
       loadOpenOrders();
     } catch (err: any) {
       alert(err.message || 'Erro ao realizar estorno.');
@@ -357,6 +368,10 @@ export default function Waiter() {
     if (!itemToSwap || !currentOrder) return;
     if (newProduct.type === 'variable') {
       alert('Para trocar, por favor selecione a variante final (sub-produto).');
+      return;
+    }
+    if (Array.isArray(newProduct.modifier_groups) && newProduct.modifier_groups.length > 0) {
+      alert('Este produto é um Combo com escolha de acompanhamentos/sabores.\n\nPara trocar por ele, estorne/remova o item atual e lance o Combo normalmente pelo cardápio.');
       return;
     }
 
@@ -612,8 +627,37 @@ export default function Waiter() {
   };
 
   const addToCart = (product: any) => {
-    // If it has modifiers, open wizard
+    // Valida estoque da garrafa/ingredientes base ANTES de abrir o Wizard de um Combo
     if (product.modifier_groups && product.modifier_groups.length > 0 && !product.__is_calculated) {
+      if (product.type === 'composition' && Array.isArray(product.ingredients) && product.ingredients.length > 0) {
+        const alreadyInCartQty = cart
+          .filter(c => (c.base_product_id || c.id) === product.id)
+          .reduce((s, c) => s + (c.quantity || 0), 0);
+        const nextQty = alreadyInCartQty + 1;
+        if (nextQty > (product.stock ?? 0)) {
+          const insufficient = product.ingredients.find((ing: any) => {
+            let neededQty = ing.quantity || 0;
+            const vol = ing.ingredient_bottle_volume_ml || 0;
+            const ingUnit = String(ing.ingredient_unit || '').toLowerCase();
+            if ((vol > 1 && neededQty >= 10 && (ingUnit === 'ml' || ingUnit === 'g' || ingUnit === 'l')) || (vol >= 200 && neededQty >= 50)) {
+              neededQty = neededQty / vol;
+            }
+            return (nextQty * neededQty) > (ing.ingredient_stock || 0);
+          });
+          if (insufficient) {
+            const ingProduct = products.find((p: any) => p.id === insufficient.ingredient_id);
+            if (ingProduct) {
+              setOriginalCartProduct(product);
+              setSelectedStockProduct(ingProduct);
+              setNewStockQuantity('');
+              setShowStockCorrectionModal(true);
+              return;
+            }
+          }
+          alert('Combo esgotado (garrafa/ingrediente base sem estoque suficiente).');
+          return;
+        }
+      }
       const sortedGroups = [...product.modifier_groups].sort((a: any, b: any) => (a.step_order || 0) - (b.step_order || 0));
       setWizardProduct({ ...product, modifier_groups: sortedGroups });
       setWizardStep(0);
@@ -628,8 +672,36 @@ export default function Waiter() {
       return;
     }
 
-    const existing = cart.find(item => item.id === product.id && !item.modifiers);
-    const intentQty = (existing?.quantity || 0) + 1;
+    const existing = product.__is_calculated
+      ? cart.find(item => item === product)
+      : cart.find(item => item.id === product.id && !item.modifiers);
+    const baseProdKey = product.base_product_id || product.id;
+    const totalSameProductInCart = cart
+      .filter(item => (item.base_product_id || item.id) === baseProdKey)
+      .reduce((s, i) => s + (i.quantity || 0), 0);
+    const intentQty = totalSameProductInCart + 1;
+
+    // Se estiver clicando "+" em um Combo já montado no carrinho, valida estoque dos acompanhamentos somando todo o carrinho!
+    if (product.__is_calculated && Array.isArray(product.modifiers) && product.modifiers.length > 0) {
+      for (const m of product.modifiers) {
+        const modProd = products.find((p: any) => p.id === m.product_id);
+        if (modProd && modProd.stock !== null && modProd.stock !== undefined) {
+          const perComboNeed = Number(m.quantity || 1);
+          const alreadyUsedInCart = cart.reduce((acc, cItem) => {
+            if (!Array.isArray(cItem.modifiers)) return acc;
+            const modNeedInItem = cItem.modifiers
+              .filter((cm: any) => cm.product_id === m.product_id)
+              .reduce((ms: number, cm: any) => ms + Number(cm.quantity || 1), 0);
+            return acc + (modNeedInItem * Number(cItem.quantity || 1));
+          }, 0);
+          const totalAfterAdd = alreadyUsedInCart + perComboNeed;
+          if (totalAfterAdd > Number(modProd.stock) + 0.0001) {
+            alert(`Estoque insuficiente do acompanhamento "${modProd.name}" (disponível: ${modProd.stock}, necessário no carrinho: ${totalAfterAdd.toFixed(2)}).`);
+            return;
+          }
+        }
+      }
+    }
 
     // Check stock for composition
     if (product.type === 'composition') {
@@ -638,7 +710,8 @@ export default function Waiter() {
         const insufficientIngredients = (product.ingredients || []).filter((ing: any) => {
           let neededQty = ing.quantity || 0;
           const vol = ing.ingredient_bottle_volume_ml || 0;
-          if (vol > 0 && neededQty >= 10) {
+          const ingUnit = String(ing.ingredient_unit || '').toLowerCase();
+          if ((vol > 1 && neededQty >= 10 && (ingUnit === 'ml' || ingUnit === 'g' || ingUnit === 'l')) || (vol >= 200 && neededQty >= 50)) {
             neededQty = neededQty / vol;
           }
           const available = ing.ingredient_stock || 0;
@@ -677,9 +750,16 @@ export default function Waiter() {
     }
 
     setCart(prev => {
-      const existing = prev.find(item => item.id === product.id);
-      if (existing) {
-        return prev.map(item => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item);
+      if (product.__is_calculated) {
+        const idx = prev.findIndex(item => item === product);
+        if (idx >= 0) {
+          return prev.map((item, i) => i === idx ? { ...item, quantity: item.quantity + 1 } : item);
+        }
+        return [...prev, { ...product, quantity: 1 }];
+      }
+      const found = prev.find(item => item.id === product.id && !item.modifiers);
+      if (found) {
+        return prev.map(item => (item.id === product.id && !item.modifiers) ? { ...item, quantity: item.quantity + 1 } : item);
       }
       return [...prev, { ...product, quantity: 1 }];
     });
@@ -727,13 +807,16 @@ export default function Waiter() {
     }
   };
 
-  const removeFromCart = (productId: number) => {
+  const removeFromCart = (target: any) => {
     setCart(prev => {
-      const existing = prev.find(item => item.id === productId);
-      if (existing && existing.quantity > 1) {
-        return prev.map(item => item.id === productId ? { ...item, quantity: item.quantity - 1 } : item);
+      const idx = typeof target === 'object' && target !== null
+        ? prev.findIndex(item => item === target)
+        : prev.findIndex(item => item.id === target);
+      if (idx < 0) return prev;
+      if (prev[idx].quantity > 1) {
+        return prev.map((item, i) => i === idx ? { ...item, quantity: item.quantity - 1 } : item);
       }
-      return prev.filter(item => item.id !== productId);
+      return prev.filter((_, i) => i !== idx);
     });
   };
 
@@ -760,7 +843,8 @@ export default function Waiter() {
         ? wizardProduct.ingredients.reduce((sum: number, ing: any) => {
             let actualQty = ing.quantity || 0;
             const vol = ing.ingredient_bottle_volume_ml || 0;
-            if (vol > 0 && actualQty >= 10) actualQty = actualQty / vol;
+            const ingUnit = String(ing.ingredient_unit || '').toLowerCase();
+            if ((vol > 1 && actualQty >= 10 && (ingUnit === 'ml' || ingUnit === 'g' || ingUnit === 'l')) || (vol >= 200 && actualQty >= 50)) actualQty = actualQty / vol;
             return sum + ((ing.ingredient_cost || 0) * actualQty);
           }, 0)
         : (wizardProduct.cost_price || 0);
@@ -921,46 +1005,126 @@ export default function Waiter() {
     }
   };
 
+  const effectiveServicePct = (() => {
+    const v = parseFloat(settings?.service_fee_pct || '0');
+    return v > 0 ? v : 10;
+  })();
+
+  const getWaiterOrderGross = (order: any) =>
+    parseFloat(((order?.items || []).reduce((sum: number, item: any) => sum + (Number(item.price_at_time || 0) * Number(item.quantity || 0)), 0)).toFixed(2));
+
+  const getWaiterOrderDiscount = (order: any) => {
+    const sub = getWaiterOrderGross(order);
+    const pct = Number(order?.discount_percentage || 0);
+    const cap = Number(order?.discount_cap || 0);
+    if (pct <= 0) return 0;
+    const base = cap > 0 ? Math.min(sub, cap) : sub;
+    return parseFloat((base * (pct / 100)).toFixed(2));
+  };
+
+  const getWaiterOrderNet = (order: any) =>
+    Math.max(0, parseFloat((getWaiterOrderGross(order) - getWaiterOrderDiscount(order)).toFixed(2)));
+
+  const rebalanceSplitEntries = (
+    entries: Array<{ id: string; method: string; amount: number; tendered?: number; change?: number }>,
+    totalDueNow: number
+  ) => {
+    let left = Math.max(0, parseFloat(totalDueNow.toFixed(2)));
+    return entries.map((e) => {
+      if (e.method === 'cash') {
+        const cashGiven = Number(e.tendered ?? e.amount ?? 0);
+        const used = Math.min(cashGiven, left);
+        const newChange = cashGiven > used ? parseFloat((cashGiven - used).toFixed(2)) : 0;
+        left = Math.max(0, parseFloat((left - used).toFixed(2)));
+        return {
+          ...e,
+          amount: parseFloat(used.toFixed(2)),
+          tendered: parseFloat(cashGiven.toFixed(2)),
+          change: newChange
+        };
+      }
+      const used = Math.min(Number(e.amount || 0), left);
+      left = Math.max(0, parseFloat((left - used).toFixed(2)));
+      return {
+        ...e,
+        amount: parseFloat(used.toFixed(2)),
+        tendered: undefined,
+        change: undefined
+      };
+    });
+  };
+
   const handleSplitPayment = async () => {
-    if (ordersToPay.length === 0 || splitEntries.length === 0 || isProcessingSplit) return;
+    if (ordersToPay.length === 0 || isProcessingSplit) return;
+    const netSubtotal = parseFloat(ordersToPay.reduce((acc, order) => acc + getWaiterOrderNet(order), 0).toFixed(2));
+    const serviceValue = includeServiceFee ? parseFloat((netSubtotal * (effectiveServicePct / 100)).toFixed(2)) : 0;
+    const finalTotal = parseFloat((netSubtotal + serviceValue + coverFee).toFixed(2));
+    const totalAlreadyPaid = parseFloat(ordersToPay.reduce((acc, order) => {
+      return acc + (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+    }, 0).toFixed(2));
+    const totalRemaining = Math.max(0, parseFloat((finalTotal - totalAlreadyPaid).toFixed(2)));
+    const alreadyFullyPaid = totalRemaining <= 0.01 && totalAlreadyPaid > 0;
+
+    if (splitEntries.length === 0 && !alreadyFullyPaid) return;
+
     setIsProcessingSplit(true);
     try {
-      const subtotal = ordersToPay.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
-      const totalDiscount = ordersToPay.reduce((acc, order) => {
-        const sub = order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0);
-        return acc + (Math.min(sub, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100));
-      }, 0);
-      const serviceValue = includeServiceFee ? (subtotal - totalDiscount) * 0.1 : 0;
-      const finalTotal = subtotal - totalDiscount + serviceValue + coverFee;
-
-      const totalAlreadyPaid = ordersToPay.reduce((acc, order) => {
-        return acc + (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
-      }, 0);
-      const totalRemaining = Math.max(0, parseFloat((finalTotal - totalAlreadyPaid).toFixed(2)));
-
-      for (const order of ordersToPay) {
-        const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
-        const proportion = subtotal > 0 ? orderSubtotal / subtotal : 1 / ordersToPay.length;
-        const orderTotal = (orderSubtotal - (Math.min(orderSubtotal, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100))) * (1 + (includeServiceFee ? 0.1 : 0)) + coverFee * proportion;
-        const orderAlreadyPaid = (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+      // Calcula o saldo restante real de cada comanda
+      const orderPlans = ordersToPay.map((order) => {
+        const orderNet = getWaiterOrderNet(order);
+        const proportion = netSubtotal > 0 ? orderNet / netSubtotal : 1 / ordersToPay.length;
+        const orderTotal = parseFloat((orderNet + (serviceValue + coverFee) * proportion).toFixed(2));
+        const orderAlreadyPaid = parseFloat(((order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0)).toFixed(2));
         const orderRemaining = Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
+        return { order, orderRemaining, entries: [] as Array<{ method: string; amount: number; tendered?: number; change?: number }> };
+      });
 
-        const orderProportion = totalRemaining > 0 ? orderRemaining / totalRemaining : proportion;
+      // Ajuste fino de centavos nas comandas com saldo para a soma bater exatamente com totalRemaining
+      const sumPlanRem = parseFloat(orderPlans.reduce((s, p) => s + p.orderRemaining, 0).toFixed(2));
+      const remDiff = parseFloat((totalRemaining - sumPlanRem).toFixed(2));
+      if (Math.abs(remDiff) > 0 && Math.abs(remDiff) <= 0.05) {
+        const targetPlan = [...orderPlans].reverse().find(p => p.orderRemaining > 0) || orderPlans[orderPlans.length - 1];
+        if (targetPlan) targetPlan.orderRemaining = Math.max(0, parseFloat((targetPlan.orderRemaining + remDiff).toFixed(2)));
+      }
 
-        const orderEntries = splitEntries.map(e => ({
-          method: e.method,
-          amount: parseFloat((e.amount * orderProportion).toFixed(2)),
-          tendered: e.tendered ? parseFloat((e.tendered * orderProportion).toFixed(2)) : undefined,
-          change: e.change ? parseFloat((e.change * orderProportion).toFixed(2)) : undefined
-        }));
-        // Adjust last entry to correct rounding so sum equals orderRemaining (abate o que ja foi pago antes)
-        const entrySum = orderEntries.reduce((s, e) => s + e.amount, 0);
-        if (orderEntries.length > 0) {
-          orderEntries[orderEntries.length - 1].amount = Math.max(0, parseFloat((orderEntries[orderEntries.length - 1].amount + (orderRemaining - entrySum)).toFixed(2)));
+      // Distribui cada forma de pagamento pelas comandas proporcionalmente ao saldo restante,
+      // ajustando centavos de cada método na última comanda com saldo (evita perder centavos ou distorcer métodos)
+      const plansWithBalance = orderPlans.filter(p => p.orderRemaining > 0.005);
+      const balanceSum = plansWithBalance.reduce((s, p) => s + p.orderRemaining, 0);
+
+      if (splitEntries.length > 0 && plansWithBalance.length > 0 && balanceSum > 0) {
+        for (const entry of splitEntries) {
+          let distributedAmt = 0;
+          let distributedTend = 0;
+          let distributedChg = 0;
+
+          plansWithBalance.forEach((plan, idx) => {
+            const isLast = idx === plansWithBalance.length - 1;
+            const share = plan.orderRemaining / balanceSum;
+            const amt = isLast
+              ? Math.max(0, parseFloat((entry.amount - distributedAmt).toFixed(2)))
+              : parseFloat((entry.amount * share).toFixed(2));
+            distributedAmt = parseFloat((distributedAmt + amt).toFixed(2));
+
+            const tend = entry.tendered !== undefined
+              ? (isLast ? Math.max(0, parseFloat((entry.tendered - distributedTend).toFixed(2))) : parseFloat((entry.tendered * share).toFixed(2)))
+              : undefined;
+            if (tend !== undefined) distributedTend = parseFloat((distributedTend + tend).toFixed(2));
+
+            const chg = entry.change !== undefined
+              ? (isLast ? Math.max(0, parseFloat((entry.change - distributedChg).toFixed(2))) : parseFloat((entry.change * share).toFixed(2)))
+              : undefined;
+            if (chg !== undefined) distributedChg = parseFloat((distributedChg + chg).toFixed(2));
+
+            if (amt > 0) {
+              plan.entries.push({ method: entry.method, amount: amt, tendered: tend, change: chg });
+            }
+          });
         }
+      }
 
-        const validEntries = orderEntries.filter(e => e.amount > 0);
-        await api.paySplitOrder(order.id, validEntries);
+      for (const plan of orderPlans) {
+        await api.paySplitOrder(plan.order.id, plan.entries);
       }
 
       const totalTroco = splitEntries.reduce((s: number, e: any) => s + (e.change || 0), 0);
@@ -1018,20 +1182,59 @@ export default function Waiter() {
     if (ordersToPay.length === 0 || splitEntries.length === 0 || isProcessingSplit) return;
     setIsProcessingSplit(true);
     try {
-      const subtotal = ordersToPay.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
-      
-      for (const order of ordersToPay) {
-        const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
-        const proportion = subtotal > 0 ? orderSubtotal / subtotal : 1 / ordersToPay.length;
+      const netSubtotal = parseFloat(ordersToPay.reduce((acc, order) => acc + getWaiterOrderNet(order), 0).toFixed(2));
+      const serviceValue = includeServiceFee ? parseFloat((netSubtotal * (effectiveServicePct / 100)).toFixed(2)) : 0;
 
-        const orderEntries = splitEntries.map(e => ({
-          method: e.method,
-          amount: parseFloat((e.amount * proportion).toFixed(2)),
-          tendered: e.tendered ? parseFloat((e.tendered * proportion).toFixed(2)) : undefined,
-          change: e.change ? parseFloat((e.change * proportion).toFixed(2)) : undefined
-        }));
+      // Calcula saldo restante real de cada comanda (evita "dinheiro fantasma" ao ratear pelo saldo em aberto e não pelo bruto)
+      const orderTargets = ordersToPay.map((order) => {
+        const orderNet = getWaiterOrderNet(order);
+        const prop = netSubtotal > 0 ? orderNet / netSubtotal : 1 / ordersToPay.length;
+        const orderTotal = parseFloat((orderNet + (serviceValue + coverFee) * prop).toFixed(2));
+        const orderAlreadyPaid = parseFloat(((order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0)).toFixed(2));
+        const remaining = Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
+        return { order, remaining, entries: [] as Array<{ method: string; amount: number; tendered?: number; change?: number }> };
+      });
 
-        await api.payPartialOrder(order.id, orderEntries);
+      const activeTargets = orderTargets.filter(t => t.remaining > 0.005);
+      const targetsToUse = activeTargets.length > 0 ? activeTargets : orderTargets;
+      const weightSum = activeTargets.length > 0
+        ? activeTargets.reduce((s, t) => s + t.remaining, 0)
+        : targetsToUse.length;
+
+      // Rateia cada entrada pelo saldo restante e ajusta centavos de arredondamento na última comanda
+      for (const entry of splitEntries) {
+        let distributedAmt = 0;
+        let distributedTend = 0;
+        let distributedChg = 0;
+
+        targetsToUse.forEach((target, idx) => {
+          const isLast = idx === targetsToUse.length - 1;
+          const share = activeTargets.length > 0 ? (target.remaining / weightSum) : (1 / targetsToUse.length);
+          const amt = isLast
+            ? Math.max(0, parseFloat((entry.amount - distributedAmt).toFixed(2)))
+            : parseFloat((entry.amount * share).toFixed(2));
+          distributedAmt = parseFloat((distributedAmt + amt).toFixed(2));
+
+          const tend = entry.tendered !== undefined
+            ? (isLast ? Math.max(0, parseFloat((entry.tendered - distributedTend).toFixed(2))) : parseFloat((entry.tendered * share).toFixed(2)))
+            : undefined;
+          if (tend !== undefined) distributedTend = parseFloat((distributedTend + tend).toFixed(2));
+
+          const chg = entry.change !== undefined
+            ? (isLast ? Math.max(0, parseFloat((entry.change - distributedChg).toFixed(2))) : parseFloat((entry.change * share).toFixed(2)))
+            : undefined;
+          if (chg !== undefined) distributedChg = parseFloat((distributedChg + chg).toFixed(2));
+
+          if (amt > 0) {
+            target.entries.push({ method: entry.method, amount: amt, tendered: tend, change: chg });
+          }
+        });
+      }
+
+      for (const target of targetsToUse) {
+        if (target.entries.length > 0) {
+          await api.payPartialOrder(target.order.id, target.entries);
+        }
       }
 
       const totalTroco = splitEntries.reduce((s: number, e: any) => s + (e.change || 0), 0);
@@ -1077,10 +1280,23 @@ export default function Waiter() {
   // Encerra comanda sem cobrança (apenas quando total = R$ 0,00)
   const handleCloseZeroOrder = async () => {
     if (!currentOrder) return;
-    if (!window.confirm(`Encerrar a comanda #${pulseira} sem cobrança? Ela não possui consumo.`)) return;
+    const activeItems = (currentOrder.items || []).filter((it: any) => !String(it.attendant_name || '').toLowerCase().includes('estorno'));
+    if (!window.confirm(`Encerrar a comanda #${pulseira} sem cobrança?`)) return;
+    let returnStock = false;
+    if (activeItems.length > 0) {
+      returnStock = window.confirm(
+        `Esta comanda possui ${activeItems.length} item(ns) ativo(s) (ex: cortesia R$ 0,00).\n\n` +
+        `Deseja DEVOLVER esses itens para o estoque?\n` +
+        `• OK (Sim): devolve ao estoque.\n• Cancelar (Não): mantém baixado no estoque.`
+      );
+    }
     setIsLoading(true);
     try {
-      await api.closeZeroOrder(currentOrder.id);
+      await api.closeZeroOrder(currentOrder.id, returnStock);
+      if (returnStock) {
+        const refreshed = await api.getProducts();
+        setProducts(refreshed);
+      }
       setView('home');
       setPulseira('');
       setCurrentOrder(null);
@@ -1148,7 +1364,11 @@ export default function Waiter() {
 
   const swapFilteredProducts = (() => {
     const swapSourceProduct = itemToSwap ? products.find(p => p.id === itemToSwap.product_id) : null;
-    const validCandidates = products.filter(p => p.type !== 'variable' && p.id !== itemToSwap?.product_id);
+    const validCandidates = products.filter(
+      p => p.type !== 'variable' &&
+        p.id !== itemToSwap?.product_id &&
+        !(Array.isArray(p.modifier_groups) && p.modifier_groups.length > 0)
+    );
 
     if (swapSearchTerm.trim()) {
       const term = swapSearchTerm.trim().toLowerCase();
@@ -2009,8 +2229,10 @@ export default function Waiter() {
                 <div className="grid grid-cols-1 gap-2.5">
                   {currentGroup?.product_modifier_items?.map((mItem: any) => {
                     const p = products.find(prod => prod.id === mItem.linked_product_id);
-                    const stock = p?.stock || 0;
-                    const hasStock = stock > 0;
+                    const stock = Number(p?.stock || 0);
+                    const unitReq = Number(mItem.quantity || 1);
+                    const maxAllowedByStock = unitReq > 0 ? Math.floor((stock + 0.0001) / unitReq) : 0;
+                    const hasStock = maxAllowedByStock >= 1;
                     const count = stepCounters[mItem.id] || 0;
 
                     if (!isMultiSelect) {
@@ -2051,7 +2273,7 @@ export default function Waiter() {
                       <div
                         key={mItem.id}
                         onClick={() => {
-                          if (hasStock && totalStepSelected < maxSelect && count < stock) {
+                          if (hasStock && totalStepSelected < maxSelect && count < maxAllowedByStock) {
                             setStepCounters(prev => ({
                               ...prev,
                               [mItem.id]: (prev[mItem.id] || 0) + 1
@@ -2107,9 +2329,9 @@ export default function Waiter() {
 
                             <button
                               type="button"
-                              disabled={totalStepSelected >= maxSelect || count >= stock}
+                              disabled={totalStepSelected >= maxSelect || count >= maxAllowedByStock}
                               onClick={() => {
-                                if (totalStepSelected < maxSelect && count < stock) {
+                                if (totalStepSelected < maxSelect && count < maxAllowedByStock) {
                                   setStepCounters(prev => ({
                                     ...prev,
                                     [mItem.id]: (prev[mItem.id] || 0) + 1
@@ -2179,7 +2401,7 @@ export default function Waiter() {
                 <div className="flex justify-between items-center text-sm">
                   <span className="text-slate-300 line-clamp-1 flex-1 mr-2">{item.name}</span>
                   <div className="flex items-center gap-3 bg-slate-950 rounded-lg p-1 shrink-0">
-                    <button onClick={() => removeFromCart(item.id)} className="w-6 h-6 flex items-center justify-center text-slate-400 hover:text-white">-</button>
+                    <button onClick={() => removeFromCart(item)} className="w-6 h-6 flex items-center justify-center text-slate-400 hover:text-white">-</button>
                     <span className="font-mono w-4 text-center">{item.quantity}</span>
                     <button onClick={() => addToCart(item)} className="w-6 h-6 flex items-center justify-center text-slate-400 hover:text-white">+</button>
                   </div>
@@ -2620,16 +2842,12 @@ export default function Waiter() {
                       }}
                       className="rounded border-slate-700 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
                     />
-                    Taxa de Serviço (10%)
+                    Taxa de Serviço ({effectiveServicePct}%)
                   </label>
                   <span className="text-slate-200 font-medium">
                     R$ {(() => {
-                      const consumption = ordersToPay.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
-                      const totalDiscount = ordersToPay.reduce((acc, order) => {
-                        const sub = order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0);
-                        return acc + (Math.min(sub, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100));
-                      }, 0);
-                      return (includeServiceFee ? (consumption - totalDiscount) * 0.1 : 0).toFixed(2);
+                      const netConsumption = ordersToPay.reduce((acc, order) => acc + getWaiterOrderNet(order), 0);
+                      return (includeServiceFee ? netConsumption * (effectiveServicePct / 100) : 0).toFixed(2);
                     })()}
                   </span>
                 </div>
@@ -2657,13 +2875,9 @@ export default function Waiter() {
                   <span className="text-slate-400 font-bold">Total a Pagar</span>
                   <span className="text-2xl font-black text-emerald-400">
                     R$ {(() => {
-                      const consumption = ordersToPay.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
-                      const totalDiscount = ordersToPay.reduce((acc, order) => {
-                        const sub = order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0);
-                        return acc + (Math.min(sub, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100));
-                      }, 0);
-                      const service = includeServiceFee ? (consumption - totalDiscount) * 0.1 : 0;
-                      return (consumption - totalDiscount + service + coverFee).toFixed(2);
+                      const netConsumption = ordersToPay.reduce((acc, order) => acc + getWaiterOrderNet(order), 0);
+                      const service = includeServiceFee ? netConsumption * (effectiveServicePct / 100) : 0;
+                      return (netConsumption + service + coverFee).toFixed(2);
                     })()}
                   </span>
                 </div>
@@ -2671,17 +2885,17 @@ export default function Waiter() {
 
               {/* Split payment UI */}
               {(() => {
-                const consumption = ordersToPay.reduce((acc: number, order: any) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
-                const totalDiscount = ordersToPay.reduce((acc: number, order: any) => {
-                  const sub = order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0);
-                  return acc + (Math.min(sub, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100));
-                }, 0);
-                const service = includeServiceFee ? (consumption - totalDiscount) * 0.1 : 0;
-                const finalTotal = consumption - totalDiscount + service + coverFee;
-                const alreadyPaid = ordersToPay.reduce((acc: number, order: any) => acc + (order.transactions || []).reduce((sum: number, t: any) => sum + t.amount, 0), 0);
+                const consumption = parseFloat(ordersToPay.reduce((acc: number, order: any) => acc + getWaiterOrderGross(order), 0).toFixed(2));
+                const totalDiscount = parseFloat(ordersToPay.reduce((acc: number, order: any) => acc + getWaiterOrderDiscount(order), 0).toFixed(2));
+                const netConsumption = Math.max(0, parseFloat((consumption - totalDiscount).toFixed(2)));
+                const service = includeServiceFee ? parseFloat((netConsumption * (effectiveServicePct / 100)).toFixed(2)) : 0;
+                const finalTotal = parseFloat((netConsumption + service + coverFee).toFixed(2));
+                const alreadyPaid = parseFloat(ordersToPay.reduce((acc: number, order: any) => acc + (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0), 0).toFixed(2));
                 const pastTransactions = ordersToPay.flatMap((order: any) => order.transactions || []).sort((a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-                const totalPaid = splitEntries.reduce((s: number, e: any) => s + e.amount, 0);
-                const remaining = Math.max(0, finalTotal - alreadyPaid - totalPaid);
+                const totalPaid = parseFloat(splitEntries.reduce((s: number, e: any) => s + e.amount, 0).toFixed(2));
+                const balanceBeforeCurrentEntries = Math.max(0, parseFloat((finalTotal - alreadyPaid).toFixed(2)));
+                const remaining = Math.max(0, parseFloat((balanceBeforeCurrentEntries - totalPaid).toFixed(2)));
+                const alreadyFullyPaidByPartials = balanceBeforeCurrentEntries <= 0.01 && alreadyPaid > 0;
 
                 const methodLabels: Record<string, string> = { cash: '💵 Dinheiro', debit: '💳 Débito', credit: '💳 Crédito', pix: '💠 PIX' };
                 const methodColors: Record<string, string> = {
@@ -2699,7 +2913,7 @@ export default function Waiter() {
 
                 const addEntry = (method: string) => {
                   if (remaining <= 0.01) return;
-                  const amt = parseFloat(splitInputAmount);
+                  const amt = parseFloat(splitInputAmount.replace(',', '.'));
                   if (!splitInputAmount || isNaN(amt) || amt <= 0) {
                     alert('Por favor, digite o valor que foi pago (Restante: R$ ' + remaining.toFixed(2) + ') antes de escolher a forma de pagamento.');
                     return;
@@ -2723,20 +2937,31 @@ export default function Waiter() {
                     value = Math.min(amt, remaining);
                   }
 
-                  setSplitEntries((prev: any[]) => [
-                    ...prev,
-                    {
-                      id: Date.now().toString(),
-                      method,
-                      amount: parseFloat(value.toFixed(2)),
-                      tendered,
-                      change
-                    }
-                  ]);
+                  setSplitEntries((prev: any[]) =>
+                    rebalanceSplitEntries(
+                      [
+                        ...prev,
+                        {
+                          id: Date.now().toString(),
+                          method,
+                          amount: parseFloat(value.toFixed(2)),
+                          tendered,
+                          change
+                        }
+                      ],
+                      balanceBeforeCurrentEntries
+                    )
+                  );
                   setSplitInputAmount('');
                 };
 
-                const inputAmt = parseFloat(splitInputAmount) || 0;
+                const removeEntry = (entryId: string) => {
+                  setSplitEntries((prev: any[]) =>
+                    rebalanceSplitEntries(prev.filter((x: any) => x.id !== entryId), balanceBeforeCurrentEntries)
+                  );
+                };
+
+                const inputAmt = parseFloat(splitInputAmount.replace(',', '.')) || 0;
                 const previewTroco = inputAmt > remaining && remaining > 0.01 ? inputAmt - remaining : 0;
                 const totalTrocoAtual = splitEntries.reduce((s: number, e: any) => s + (e.change || 0), 0);
 
@@ -2764,9 +2989,11 @@ export default function Waiter() {
                         <span className="text-xs font-medium text-slate-500">pessoas</span>
                       </div>
                       <div className="text-right">
-                        <span className="text-[10px] text-slate-500 block font-bold uppercase tracking-wider leading-none mb-1">Cada um Paga</span>
+                        <span className="text-[10px] text-slate-500 block font-bold uppercase tracking-wider leading-none mb-1">
+                          {alreadyPaid > 0 ? 'Cada um Paga (Restante)' : 'Cada um Paga'}
+                        </span>
                         <span className="text-base font-black text-blue-400">
-                          R$ {(finalTotal / (parseInt(splitPeopleCount) || 1)).toFixed(2)}
+                          R$ {(balanceBeforeCurrentEntries / (parseInt(splitPeopleCount) || 1)).toFixed(2)}
                         </span>
                       </div>
                     </div>
@@ -2877,7 +3104,7 @@ export default function Waiter() {
                               )}
                             </div>
                             <span className="font-bold text-sm">R$ {e.amount.toFixed(2)}</span>
-                            <button onClick={() => setSplitEntries((prev: any[]) => prev.filter((x: any) => x.id !== e.id))} className="opacity-60 hover:opacity-100 transition-opacity ml-1">
+                            <button onClick={() => removeEntry(e.id)} className="opacity-60 hover:opacity-100 transition-opacity ml-1">
                               <X size={14} />
                             </button>
                           </div>
@@ -2947,10 +3174,10 @@ export default function Waiter() {
                       </button>
                       <button
                         onClick={() => setPaymentConfirmStep('close')}
-                        disabled={splitEntries.length === 0 || Math.abs((finalTotal - alreadyPaid) - totalPaid) > 0.02 || isProcessingSplit}
+                        disabled={(!alreadyFullyPaidByPartials && (splitEntries.length === 0 || Math.abs(balanceBeforeCurrentEntries - totalPaid) > 0.02)) || isProcessingSplit}
                         className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-colors text-sm flex justify-center items-center gap-2"
                       >
-                        Fechar Conta →
+                        {alreadyFullyPaidByPartials && splitEntries.length === 0 ? '✅ Quitar (Já Paga) →' : 'Fechar Conta →'}
                       </button>
                     </div>
 
@@ -2967,9 +3194,12 @@ export default function Waiter() {
                         .reduce((s: number, e: any) => s + e.amount, 0);
                       const hasCash = cashEntriesTotal > 0;
                       const singleEntry = splitEntries.length === 1 ? splitEntries[0] : null;
-                      const confirmBtnLabel = singleEntry
-                        ? `✅ CONFIRMAR R$ ${totalPaid.toFixed(2)} EM ${methodUpper[singleEntry.method] || singleEntry.method.toUpperCase()}`
-                        : `✅ CONFIRMAR R$ ${totalPaid.toFixed(2)} (PAGAMENTO DIVIDIDO)`;
+                      const confirmBtnLabel =
+                        alreadyFullyPaidByPartials && splitEntries.length === 0
+                          ? `✅ ENCERRAR COMANDA (JÁ QUITADA NOS PARCIAIS)`
+                          : singleEntry
+                            ? `✅ CONFIRMAR R$ ${totalPaid.toFixed(2)} EM ${methodUpper[singleEntry.method] || singleEntry.method.toUpperCase()}`
+                            : `✅ CONFIRMAR R$ ${totalPaid.toFixed(2)} (PAGAMENTO DIVIDIDO)`;
                       const confirmBtnColor = singleEntry
                         ? (singleEntry.method === 'cash'
                             ? 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-900/40'
@@ -2982,12 +3212,27 @@ export default function Waiter() {
 
                       const handleQuickSwitchMethod = (entryId: string, newMethod: string) => {
                         setSplitEntries((prev: any[]) =>
+                          rebalanceSplitEntries(
+                            prev.map((item: any) => {
+                              if (item.id !== entryId) return item;
+                              if (newMethod === 'cash') {
+                                return { ...item, method: 'cash', tendered: item.tendered || item.amount, change: item.change || 0 };
+                              }
+                              return { ...item, method: newMethod, tendered: undefined, change: undefined };
+                            }),
+                            balanceBeforeCurrentEntries
+                          )
+                        );
+                      };
+
+                      const handleUpdatePartialCashTendered = (entryId: string, rawVal: string) => {
+                        const parsed = parseFloat(rawVal.replace(',', '.')) || 0;
+                        setSplitEntries((prev: any[]) =>
                           prev.map((item: any) => {
-                            if (item.id !== entryId) return item;
-                            if (newMethod === 'cash') {
-                              return { ...item, method: 'cash', tendered: item.tendered || item.amount, change: item.change || 0 };
-                            }
-                            return { ...item, method: newMethod, tendered: undefined, change: undefined };
+                            if (item.id !== entryId || item.method !== 'cash') return item;
+                            const tendered = parsed > item.amount ? parseFloat(parsed.toFixed(2)) : item.amount;
+                            const change = tendered > item.amount ? parseFloat((tendered - item.amount).toFixed(2)) : 0;
+                            return { ...item, tendered, change };
                           })
                         );
                       };
@@ -3020,7 +3265,7 @@ export default function Waiter() {
                                 </div>
                               )}
                               <div className={`flex justify-between items-center px-2.5 py-1.5 rounded-lg border font-bold ${includeServiceFee ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-amber-500/10 border-amber-500/30 text-amber-300'}`}>
-                                <span>{includeServiceFee ? '✅ Taxa de Serviço (10% INCLUÍDA):' : '❌ Taxa de Serviço (SEM 10%):'}</span>
+                                <span>{includeServiceFee ? `✅ Taxa de Serviço (${effectiveServicePct}% INCLUÍDA):` : `❌ Taxa de Serviço (SEM ${effectiveServicePct}%):`}</span>
                                 <span className="font-mono">{includeServiceFee ? `+ R$ ${service.toFixed(2)}` : 'R$ 0.00'}</span>
                               </div>
                               {coverFee > 0 && (
@@ -3059,7 +3304,29 @@ export default function Waiter() {
                                     <span className="text-2xl font-black font-mono">R$ {e.amount.toFixed(2)}</span>
                                   </div>
 
-                                  {e.method === 'cash' && e.tendered && e.tendered > e.amount && (
+                                  {e.method === 'cash' && paymentConfirmStep === 'partial' && (
+                                    <div className="p-2 rounded-lg bg-slate-950/70 border border-slate-700 space-y-1.5 text-xs">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-slate-300 font-semibold">Nota entregue (p/ troco):</span>
+                                        <input
+                                          type="text"
+                                          inputMode="decimal"
+                                          defaultValue={e.tendered && e.tendered > e.amount ? e.tendered.toFixed(2) : ''}
+                                          onChange={(ev) => handleUpdatePartialCashTendered(e.id, ev.target.value)}
+                                          placeholder={`Ex: ${Math.ceil(e.amount / 10) * 10 + 10}`}
+                                          className="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-right font-mono font-bold text-white outline-none focus:ring-1 focus:ring-emerald-500"
+                                        />
+                                      </div>
+                                      {e.change > 0 && (
+                                        <div className="flex justify-between text-amber-300 font-black pt-1 border-t border-slate-800">
+                                          <span>💰 Troco do Parcial:</span>
+                                          <span>R$ {Number(e.change).toFixed(2)}</span>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {e.method === 'cash' && paymentConfirmStep !== 'partial' && e.tendered && e.tendered > e.amount && (
                                     <div className="p-2 rounded-lg bg-slate-950/70 border border-amber-500/40 flex justify-between items-center text-xs">
                                       <span className="text-slate-300">Recebe nota: <strong className="text-white">R$ {Number(e.tendered).toFixed(2)}</strong></span>
                                       <span className="text-amber-300 font-black">💰 Troco: R$ {Number(e.change || 0).toFixed(2)}</span>
@@ -3151,10 +3418,25 @@ export default function Waiter() {
                 <button
                   onClick={async () => {
                     if (!currentOrder) return;
-                    if (!window.confirm('Encerrar a comanda #' + pulseira + ' sem cobranca? Ela nao possui consumo registrado.')) return;
+                    const targetOrders = ordersToPay.length > 0 ? ordersToPay : (currentOrder ? [currentOrder] : []);
+                    if (targetOrders.length === 0) return;
+                    if (!window.confirm(`Encerrar ${targetOrders.length > 1 ? `${targetOrders.length} comandas` : `a comanda #${pulseira}`} sem cobrança?`)) return;
+                    const activeItemsCount = targetOrders.reduce((acc: number, o: any) => acc + (o.items || []).filter((it: any) => !String(it.attendant_name || '').toLowerCase().includes('estorno')).length, 0);
+                    let returnStock = false;
+                    if (activeItemsCount > 0) {
+                      returnStock = window.confirm(
+                        `Há ${activeItemsCount} item(ns) ativo(s) (ex: cortesia R$ 0,00).\n\nDeseja DEVOLVER esses itens para o estoque?\n• OK (Sim): devolve ao estoque.\n• Cancelar (Não): mantém baixado.`
+                      );
+                    }
                     setIsLoading(true);
                     try {
-                      await api.closeZeroOrder(currentOrder.id);
+                      for (const ord of targetOrders) {
+                        await api.closeZeroOrder(ord.id, returnStock);
+                      }
+                      if (returnStock) {
+                        const refreshed = await api.getProducts();
+                        setProducts(refreshed);
+                      }
                       setPaymentConfirmStep(null);
                       setIsPaymentModalOpen(false);
                       setSplitEntries([]);
@@ -3634,7 +3916,7 @@ export default function Waiter() {
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-4 space-y-2">
-              {refundOrderDetails.items?.length === 0 && (
+              {(!refundOrderDetails.items || refundOrderDetails.items.length === 0) && (!refundOrderDetails.refunds || refundOrderDetails.refunds.length === 0) && (
                 <p className="text-center text-slate-500 py-8">Nenhum item nesta comanda.</p>
               )}
               {refundOrderDetails.items?.map((item: any) => {
@@ -3670,6 +3952,26 @@ export default function Waiter() {
                   </div>
                 );
               })}
+              {(refundOrderDetails.refunds || []).map((rf: any) => (
+                <div key={`rf-${rf.id}`} className="flex items-center justify-between p-3 rounded-xl border bg-red-950/20 border-red-900/30 opacity-75">
+                  <div>
+                    <p className="font-bold text-red-400 line-through">
+                      {rf.quantity}x {rf.product_name}{rf.parent_name ? ` (${rf.parent_name})` : ''}
+                    </p>
+                    <p className="text-xs text-slate-400">
+                      Lançado por: {rf.original_attendant || 'Sistema'} · Estornado por: {rf.refunded_by || 'Equipe'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono font-bold text-slate-500 line-through">
+                      R$ {Number(rf.original_total || 0).toFixed(2)}
+                    </span>
+                    <span className="text-red-300 text-[11px] font-bold uppercase px-2 py-1 bg-red-500/15 rounded-md">
+                      {rf.returned_to_stock ? 'Estornado · Dev. Estoque' : 'Estornado'}
+                    </span>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         </div>

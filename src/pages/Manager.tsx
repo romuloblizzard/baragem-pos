@@ -10,6 +10,7 @@ import {
 import * as XLSX from 'xlsx';
 import { parseBrNumber } from '../utils/numberFormat';
 import { ItemDiscountModal } from '../components/ItemDiscountModal';
+import { printCashierReceipt } from '../components/CashierModals';
 
 const formatCategoryName = (name: string) => {
   if (!name) return '';
@@ -47,6 +48,17 @@ const getProductMeasurementType = (p: any): 'liquid' | 'solid' | 'unit' | 'packa
     (name.includes('gelo') && !name.includes('coco') && !name.includes('sabor') && (u === 'g' || u === 'kg' || fmt.includes('pacote') || fmt.includes('saco')) && vol > 1)
   ) {
     return 'ice';
+  }
+
+  // 💧 Garrafas / Bebidas com volume em ml ou L (mesmo se salvas com unit='un', ex: Garrafa Gin Bombay 750ml)
+  const catName = (p.category_name || '').toLowerCase();
+  const looksLikeLiquidBottle =
+    fmt.includes('garrafa') ||
+    fmt.includes('barril') ||
+    catName === 'garrafa' ||
+    /\bgarrafa\b|\b\d+(?:[.,]\d+)?\s*(?:ml|litro|litros)\b|\b\d+\s*l\b/i.test(name);
+  if (looksLikeLiquidBottle && vol > 1) {
+    return 'liquid';
   }
 
   // 📦 Pacote / Caixa / Fardo de Unidades fracionadas (ex: Caixa de Alumínio c/ 50 folhas, Fardo c/ 12 latas, Pacote c/ 100 copos)
@@ -581,7 +593,8 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
 
     setIsSwapping(true);
     try {
-      await api.swapOrderItem(viewDetailsOrder.id, swapItemTarget.id, newProduct.id);
+      const managerAuthName = (localStorage.getItem('pos_employee_name') || 'Gerente').trim().split(' ')[0];
+      await api.swapOrderItem(viewDetailsOrder.id, swapItemTarget.id, newProduct.id, managerAuthName);
       const updated = await api.getOrder(viewDetailsOrder.pulseira);
       setViewDetailsOrder(updated);
       api.getOrders('open').then(setOrders);
@@ -624,24 +637,62 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
     setCashTenderedInput('');
   };
 
+  const effectiveServicePct = (() => {
+    const v = parseFloat(settings?.service_fee_pct || '0');
+    return v > 0 ? v : 10;
+  })();
+
+  const getOrderGrossSubtotal = (order: any) =>
+    parseFloat(((order?.items || []).reduce((sum: number, item: any) => sum + (Number(item.price_at_time || 0) * Number(item.quantity || 0)), 0)).toFixed(2));
+
+  const getOrderDiscountAmount = (order: any) => {
+    const sub = getOrderGrossSubtotal(order);
+    const pct = Number(order?.discount_percentage || 0);
+    const cap = Number(order?.discount_cap || 0);
+    if (pct <= 0) return 0;
+    const base = cap > 0 ? Math.min(sub, cap) : sub;
+    return parseFloat((base * (pct / 100)).toFixed(2));
+  };
+
+  const getOrderNetSubtotal = (order: any) =>
+    Math.max(0, parseFloat((getOrderGrossSubtotal(order) - getOrderDiscountAmount(order)).toFixed(2)));
+
+  const getOrderAlreadyPaid = (order: any) =>
+    parseFloat(((order?.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0)).toFixed(2));
+
   const handleCloseOrders = async (method: string, tenderedFromModal?: number) => {
     if (isProcessingPayment) return;
     setIsProcessingPayment(true);
     const ordersToClose = selectedOrders.length > 0 ? selectedOrders : (viewDetailsOrder ? [viewDetailsOrder] : []);
 
     try {
-      const subtotal = ordersToClose.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
-      const serviceValue = includeServiceFee ? subtotal * 0.1 : 0;
+      const netSubtotalSum = parseFloat(ordersToClose.reduce((acc, order) => acc + getOrderNetSubtotal(order), 0).toFixed(2));
+      const serviceValue = includeServiceFee ? parseFloat((netSubtotalSum * (effectiveServicePct / 100)).toFixed(2)) : 0;
+      const totalFees = parseFloat((serviceValue + coverFee).toFixed(2));
 
-      let totalRemainingToPaySum = 0;
-      for (const order of ordersToClose) {
-        const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
-        const proportion = subtotal > 0 ? orderSubtotal / subtotal : 0;
-        const orderFees = (serviceValue + coverFee) * proportion;
-        const orderTotal = orderSubtotal + orderFees;
-        const orderAlreadyPaid = (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
-        totalRemainingToPaySum += Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
+      // Calcula saldo restante real de cada comanda (com desconto VIP/Func., couvert mesmo se subtotal=0 e ajuste de centavos)
+      const perOrderAmounts = ordersToClose.map((order, idx) => {
+        const orderNet = getOrderNetSubtotal(order);
+        const proportion = netSubtotalSum > 0 ? orderNet / netSubtotalSum : (1 / ordersToClose.length);
+        const orderFees = totalFees * proportion;
+        const orderTotal = parseFloat((orderNet + orderFees).toFixed(2));
+        const orderAlreadyPaid = getOrderAlreadyPaid(order);
+        const remaining = Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
+        return { order, idx, remaining };
+      });
+
+      // Ajuste fino de centavos na última comanda com saldo para bater exatamente com o total exibido na Etapa 2
+      const expectedGroupTotal = parseFloat((netSubtotalSum + totalFees).toFixed(2));
+      const totalAlreadyPaidSum = parseFloat(ordersToClose.reduce((acc, o) => acc + getOrderAlreadyPaid(o), 0).toFixed(2));
+      const expectedGroupRemaining = Math.max(0, parseFloat((expectedGroupTotal - totalAlreadyPaidSum).toFixed(2)));
+      const rawRemainingSum = parseFloat(perOrderAmounts.reduce((s, x) => s + x.remaining, 0).toFixed(2));
+      const diffCents = parseFloat((expectedGroupRemaining - rawRemainingSum).toFixed(2));
+      if (Math.abs(diffCents) > 0 && Math.abs(diffCents) <= 0.05 && perOrderAmounts.length > 0) {
+        const lastWithBalance = [...perOrderAmounts].reverse().find(x => x.remaining > 0) || perOrderAmounts[perOrderAmounts.length - 1];
+        lastWithBalance.remaining = Math.max(0, parseFloat((lastWithBalance.remaining + diffCents).toFixed(2)));
       }
+
+      const totalRemainingToPaySum = parseFloat(perOrderAmounts.reduce((s, x) => s + x.remaining, 0).toFixed(2));
 
       let tenderedVal: number | undefined = undefined;
       let changeVal: number | undefined = undefined;
@@ -651,18 +702,12 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
         changeVal = parseFloat((tenderedFromModal - totalRemainingToPaySum).toFixed(2));
       }
 
-      for (const order of ordersToClose) {
-        const orderSubtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
-        const proportion = subtotal > 0 ? orderSubtotal / subtotal : 0;
-        const orderFees = (serviceValue + coverFee) * proportion;
-        const orderTotal = orderSubtotal + orderFees;
-        const orderAlreadyPaid = (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
-        const orderRemainingToPay = Math.max(0, parseFloat((orderTotal - orderAlreadyPaid).toFixed(2)));
-
+      for (const item of perOrderAmounts) {
+        const orderRemainingToPay = item.remaining;
         const orderTendered = tenderedVal && totalRemainingToPaySum > 0 ? parseFloat((tenderedVal * (orderRemainingToPay / totalRemainingToPaySum)).toFixed(2)) : undefined;
         const orderChange = changeVal && totalRemainingToPaySum > 0 ? parseFloat((changeVal * (orderRemainingToPay / totalRemainingToPaySum)).toFixed(2)) : undefined;
 
-        await api.payOrder(order.id, orderRemainingToPay, method, orderTendered, orderChange);
+        await api.payOrder(item.order.id, orderRemainingToPay, method, orderTendered, orderChange);
       }
 
       if (changeVal && changeVal > 0) {
@@ -686,11 +731,15 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
     }
   };
 
-  const totalSelected = selectedOrders.reduce((acc, order) => {
-    return acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0);
-  }, 0);
+  const totalSelectedGross = parseFloat(selectedOrders.reduce((acc, order) => acc + getOrderGrossSubtotal(order), 0).toFixed(2));
+  const totalSelectedDiscount = parseFloat(selectedOrders.reduce((acc, order) => acc + getOrderDiscountAmount(order), 0).toFixed(2));
+  const totalSelected = parseFloat(selectedOrders.reduce((acc, order) => acc + getOrderNetSubtotal(order), 0).toFixed(2));
+  const totalSelectedAlreadyPaid = parseFloat(selectedOrders.reduce((acc, order) => acc + getOrderAlreadyPaid(order), 0).toFixed(2));
 
-  const totalViewDetails = viewDetailsOrder?.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0) || 0;
+  const totalViewDetailsGross = viewDetailsOrder ? getOrderGrossSubtotal(viewDetailsOrder) : 0;
+  const totalViewDetailsDiscount = viewDetailsOrder ? getOrderDiscountAmount(viewDetailsOrder) : 0;
+  const totalViewDetails = viewDetailsOrder ? getOrderNetSubtotal(viewDetailsOrder) : 0;
+  const totalViewDetailsAlreadyPaid = viewDetailsOrder ? getOrderAlreadyPaid(viewDetailsOrder) : 0;
 
   const averageTicket = stats.paidOrdersCount > 0 ? stats.totalRevenue / stats.paidOrdersCount : 0;
 
@@ -790,13 +839,12 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
 
                 <div className="mt-3 pt-3 border-t border-slate-700/50 space-y-1">
                   {(() => {
-                    const subtotal = order.items.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0);
-                    // Aplica desconto (regra idêntica ao Waiter)
-                    const discount = Math.min(subtotal, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100);
-                    const subtotalWithDiscount = subtotal - discount;
-                    const taxa = subtotalWithDiscount * (parseFloat(settings?.service_fee_pct || '10') / 100); // Taxa de 10%
+                    const subtotal = getOrderGrossSubtotal(order);
+                    const discount = getOrderDiscountAmount(order);
+                    const subtotalWithDiscount = Math.max(0, subtotal - discount);
+                    const taxa = subtotalWithDiscount * (effectiveServicePct / 100);
                     const totalOrder = subtotalWithDiscount + taxa;
-                    const totalPaid = (order.transactions || []).reduce((acc: number, tx: any) => acc + tx.amount, 0);
+                    const totalPaid = getOrderAlreadyPaid(order);
 
                     return (
                       <>
@@ -811,7 +859,7 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                           </div>
                         )}
                         <div className="flex justify-between items-center text-sm">
-                          <span className="text-slate-400">Taxa ({settings?.service_fee_pct || '10'}%)</span>
+                          <span className="text-slate-400">Taxa ({effectiveServicePct}%)</span>
                           <span className="text-amber-400">R$ {taxa.toFixed(2)}</span>
                         </div>
                         <div className="flex justify-between items-center pt-1 mt-1 border-t border-slate-700/50">
@@ -991,11 +1039,29 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
             </div>
 
             <div className="pt-4 border-t border-slate-800">
-              <div className="flex justify-between items-center mb-4">
-                <span className="text-slate-400">Subtotal</span>
-                <span className="text-2xl font-bold text-emerald-400">
-                  R$ {totalViewDetails.toFixed(2)}
-                </span>
+              <div className="space-y-1 mb-4">
+                <div className="flex justify-between items-center text-sm">
+                  <span className="text-slate-400">Consumo Bruto</span>
+                  <span className="text-slate-200 font-semibold">R$ {totalViewDetailsGross.toFixed(2)}</span>
+                </div>
+                {totalViewDetailsDiscount > 0 && (
+                  <div className="flex justify-between items-center text-sm text-blue-400 font-semibold">
+                    <span>Desconto ({viewDetailsOrder.discount_percentage}%)</span>
+                    <span>- R$ {totalViewDetailsDiscount.toFixed(2)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between items-center pt-1">
+                  <span className="text-slate-400">Subtotal Líquido</span>
+                  <span className="text-2xl font-bold text-emerald-400">
+                    R$ {totalViewDetails.toFixed(2)}
+                  </span>
+                </div>
+                {totalViewDetailsAlreadyPaid > 0 && (
+                  <div className="flex justify-between items-center text-xs text-amber-400 font-semibold">
+                    <span>Já Pago (Parciais)</span>
+                    <span>- R$ {totalViewDetailsAlreadyPaid.toFixed(2)}</span>
+                  </div>
+                )}
               </div>
 
               {isPaymentModalOpen && (
@@ -1008,10 +1074,10 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                         onChange={(e) => setIncludeServiceFee(e.target.checked)}
                         className="rounded border-slate-700 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
                       />
-                      Taxa de Serviço (10%)
+                      Taxa de Serviço ({effectiveServicePct}%)
                     </label>
                     <span className="text-slate-200 font-medium">
-                      R$ {(includeServiceFee ? totalViewDetails * 0.1 : 0).toFixed(2)}
+                      R$ {(includeServiceFee ? totalViewDetails * (effectiveServicePct / 100) : 0).toFixed(2)}
                     </span>
                   </div>
 
@@ -1031,9 +1097,9 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                   </div>
 
                   <div className="flex justify-between items-center pt-3 border-t border-slate-800">
-                    <span className="text-slate-400">Total Geral</span>
+                    <span className="text-slate-400">{totalViewDetailsAlreadyPaid > 0 ? 'Saldo a Pagar' : 'Total Geral'}</span>
                     <span className="text-2xl font-bold text-emerald-400">
-                      R$ {(totalViewDetails + (includeServiceFee ? totalViewDetails * 0.1 : 0) + coverFee).toFixed(2)}
+                      R$ {Math.max(0, totalViewDetails + (includeServiceFee ? totalViewDetails * (effectiveServicePct / 100) : 0) + coverFee - totalViewDetailsAlreadyPaid).toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -1075,9 +1141,29 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
             <p className="text-slate-400 mb-2">
               Fechando {selectedOrders.length} pedidos.
             </p>
-            <p className="text-2xl font-bold text-emerald-400 mb-6">
-              Subtotal: R$ {totalSelected.toFixed(2)}
-            </p>
+            <div className="space-y-1 mb-4 text-sm">
+              {totalSelectedDiscount > 0 && (
+                <>
+                  <div className="flex justify-between text-slate-400">
+                    <span>Consumo Bruto:</span>
+                    <span>R$ {totalSelectedGross.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between text-blue-400 font-semibold">
+                    <span>Descontos Aplicados:</span>
+                    <span>- R$ {totalSelectedDiscount.toFixed(2)}</span>
+                  </div>
+                </>
+              )}
+              <p className="text-2xl font-bold text-emerald-400">
+                Subtotal: R$ {totalSelected.toFixed(2)}
+              </p>
+              {totalSelectedAlreadyPaid > 0 && (
+                <div className="flex justify-between text-xs text-amber-400 font-semibold">
+                  <span>Já Pago (Parciais):</span>
+                  <span>- R$ {totalSelectedAlreadyPaid.toFixed(2)}</span>
+                </div>
+              )}
+            </div>
 
             <div className="space-y-3 mb-6 border-t border-slate-800 pt-3">
               <div className="flex justify-between items-center text-sm">
@@ -1088,10 +1174,10 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                     onChange={(e) => setIncludeServiceFee(e.target.checked)}
                     className="rounded border-slate-700 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
                   />
-                  Taxa de Serviço (10%)
+                  Taxa de Serviço ({effectiveServicePct}%)
                 </label>
                 <span className="text-slate-200 font-medium">
-                  R$ {(includeServiceFee ? totalSelected * 0.1 : 0).toFixed(2)}
+                  R$ {(includeServiceFee ? totalSelected * (effectiveServicePct / 100) : 0).toFixed(2)}
                 </span>
               </div>
 
@@ -1111,9 +1197,9 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
               </div>
 
               <div className="flex justify-between items-center pt-3 border-t border-slate-800">
-                <span className="text-slate-400">Total Geral</span>
+                <span className="text-slate-400">{totalSelectedAlreadyPaid > 0 ? 'Saldo a Pagar' : 'Total Geral'}</span>
                 <span className="text-2xl font-bold text-emerald-400">
-                  R$ {(totalSelected + (includeServiceFee ? totalSelected * 0.1 : 0) + coverFee).toFixed(2)}
+                  R$ {Math.max(0, totalSelected + (includeServiceFee ? totalSelected * (effectiveServicePct / 100) : 0) + coverFee - totalSelectedAlreadyPaid).toFixed(2)}
                 </span>
               </div>
             </div>
@@ -1132,10 +1218,12 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
       {/* ETAPA 2 — CONFIRMAÇÃO FINAL DE PAGAMENTO NO GERENTE (ANTI-ERRO DE CAIXA) */}
       {pendingPaymentMethod && (() => {
         const ordersToConfirm = selectedOrders.length > 0 ? selectedOrders : (viewDetailsOrder ? [viewDetailsOrder] : []);
-        const consumption = ordersToConfirm.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
-        const serviceReal = includeServiceFee ? consumption * 0.1 : 0;
-        const alreadyPaid = ordersToConfirm.reduce((acc, order) => acc + (order.transactions || []).reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0), 0);
-        const totalToPay = Math.max(0, parseFloat((consumption + serviceReal + coverFee - alreadyPaid).toFixed(2)));
+        const consumption = parseFloat(ordersToConfirm.reduce((acc, order) => acc + getOrderGrossSubtotal(order), 0).toFixed(2));
+        const totalDiscount = parseFloat(ordersToConfirm.reduce((acc, order) => acc + getOrderDiscountAmount(order), 0).toFixed(2));
+        const netConsumption = Math.max(0, parseFloat((consumption - totalDiscount).toFixed(2)));
+        const serviceReal = includeServiceFee ? parseFloat((netConsumption * (effectiveServicePct / 100)).toFixed(2)) : 0;
+        const alreadyPaid = parseFloat(ordersToConfirm.reduce((acc, order) => acc + getOrderAlreadyPaid(order), 0).toFixed(2));
+        const totalToPay = Math.max(0, parseFloat((netConsumption + serviceReal + coverFee - alreadyPaid).toFixed(2)));
 
         const parsedTendered = parseFloat(cashTenderedInput.replace(',', '.')) || 0;
         const trocoCalc = pendingPaymentMethod === 'cash' && parsedTendered > totalToPay ? parsedTendered - totalToPay : 0;
@@ -1174,8 +1262,14 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
                   <span>Consumo dos Itens:</span>
                   <span className="font-mono text-slate-200 font-semibold">R$ {consumption.toFixed(2)}</span>
                 </div>
+                {totalDiscount > 0 && (
+                  <div className="flex justify-between text-blue-400 font-semibold">
+                    <span>Desconto Aplicado:</span>
+                    <span className="font-mono">- R$ {totalDiscount.toFixed(2)}</span>
+                  </div>
+                )}
                 <div className={`flex justify-between items-center px-2.5 py-1.5 rounded-lg border font-bold ${includeServiceFee ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-amber-500/10 border-amber-500/30 text-amber-300'}`}>
-                  <span>{includeServiceFee ? '✅ Taxa de Serviço (10% INCLUÍDA):' : '❌ Taxa de Serviço (SEM 10%):'}</span>
+                  <span>{includeServiceFee ? `✅ Taxa de Serviço (${effectiveServicePct}% INCLUÍDA):` : `❌ Taxa de Serviço (SEM ${effectiveServicePct}%):`}</span>
                   <span className="font-mono">{includeServiceFee ? `+ R$ ${serviceReal.toFixed(2)}` : 'R$ 0.00'}</span>
                 </div>
                 {coverFee > 0 && (
@@ -1317,7 +1411,11 @@ function Dashboard({ stats, period, setPeriod, onGoToCashier }: { stats: any, pe
       {/* Modal de Troca de Produto (Últimos 2 itens) no Gerente */}
       {swapItemTarget && (() => {
         const sourceProd = swapProducts.find(p => p.id === swapItemTarget.product_id);
-        const candidates = swapProducts.filter(p => p.type !== 'variable' && p.id !== swapItemTarget.product_id);
+        const candidates = swapProducts.filter(
+          p => p.type !== 'variable' &&
+            p.id !== swapItemTarget.product_id &&
+            !(Array.isArray(p.modifier_groups) && p.modifier_groups.length > 0)
+        );
         const filtered = swapSearch.trim()
           ? candidates.filter(p => {
               const t = swapSearch.trim().toLowerCase();
@@ -1521,8 +1619,9 @@ function History() {
     }
 
     data.orders.forEach((order: any) => {
+      if (order.status !== 'paid') return; // Ignora abertas e canceladas no faturamento e CMV
       // Use closed_at (payment date) for paid orders so they appear on the day they were paid, not opened
-      const dateRaw = order.status === 'paid' && order.closed_at ? new Date(order.closed_at) : new Date(order.created_at);
+      const dateRaw = order.closed_at ? new Date(order.closed_at) : new Date(order.created_at);
       // Filter by period when applicable
       if (periodStart && dateRaw < periodStart) return;
       if (periodEnd && dateRaw > periodEnd) return;
@@ -1545,7 +1644,10 @@ function History() {
     });
 
     data.transactions.forEach((tx: any) => {
-      const dateString = new Date(tx.created_at).toLocaleDateString('pt-BR');
+      const txDate = new Date(tx.created_at);
+      if (periodStart && txDate < periodStart) return;
+      if (periodEnd && txDate > periodEnd) return;
+      const dateString = txDate.toLocaleDateString('pt-BR');
       if (!statsMap[dateString]) {
          statsMap[dateString] = { date: dateString, gross: 0, cmv: 0, cash: 0, debit: 0, credit: 0, pix: 0, cashier: 0, orders: [], items: [], transactions: [] };
       }
@@ -1577,7 +1679,7 @@ function History() {
 
   useEffect(() => {
     loadData();
-  }, [historyPeriod, historyStartDate, historyEndDate]);
+  }, [historyPeriod, historyStartDate, historyEndDate, subTab, teamDays, teamStart, teamEnd]);
 
   const loadData = async () => {
     setLoading(true);
@@ -1607,9 +1709,47 @@ function History() {
            isoEnd = d.toISOString();
         }
       }
+
+      // Quando o usuário está na aba Taxa / Equipe e escolhe 15 dias, 20 dias ou personalizado,
+      // garante que o intervalo buscado no banco cubra todo o período da equipe (não fica preso em "Hoje")
+      let historyFetchStart = isoStart;
+      let historyFetchEnd = isoEnd;
+      if (subTab === 'team') {
+        let teamRangeStart: Date | null = null;
+        let teamRangeEnd: Date | null = null;
+        if (teamDays === 15 || teamDays === 20) {
+          teamRangeStart = new Date(now);
+          teamRangeStart.setDate(teamRangeStart.getDate() - teamDays);
+          teamRangeStart.setHours(0, 0, 0, 0);
+        } else if (teamDays === 'custom') {
+          if (teamStart) {
+            const d = new Date(teamStart);
+            d.setMinutes(d.getMinutes() + d.getTimezoneOffset());
+            teamRangeStart = d;
+          }
+          if (teamEnd) {
+            const d = new Date(teamEnd);
+            d.setMinutes(d.getMinutes() + d.getTimezoneOffset());
+            d.setHours(23, 59, 59, 999);
+            teamRangeEnd = d;
+          }
+        }
+        if (teamRangeStart) {
+          if (!historyFetchStart || teamRangeStart.getTime() < new Date(historyFetchStart).getTime()) {
+            historyFetchStart = teamRangeStart.toISOString();
+          }
+        }
+        if (teamRangeEnd) {
+          if (!historyFetchEnd || teamRangeEnd.getTime() > new Date(historyFetchEnd).getTime()) {
+            historyFetchEnd = teamRangeEnd.toISOString();
+          }
+        } else if (teamDays === 15 || teamDays === 20) {
+          historyFetchEnd = undefined;
+        }
+      }
       
       const [res, sett, dreRes] = await Promise.all([
-        api.getGeneralHistory(isoStart, isoEnd), 
+        api.getGeneralHistory(historyFetchStart, historyFetchEnd), 
         api.getSettings(),
         api.getDRE(isoStart || '1970-01-01', isoEnd || '2100-01-01')
       ]);
@@ -1651,19 +1791,59 @@ function History() {
     }
   };
 
-  // 1. Payment Methods: Group transactions by method
-  const paymentMethods = data.transactions?.reduce((acc: any, t: any) => {
-    acc[t.method] = (acc[t.method] || 0) + Number(t.amount);
+  // Bounds de período reutilizados nas abas Resumo e Produtos Vendidos
+  const historyPeriodBounds = useMemo(() => {
+    let start: Date | null = null;
+    let end: Date | null = null;
+    const now = new Date();
+    if (historyPeriod === 'today') {
+      start = new Date(now); start.setHours(0, 0, 0, 0);
+      end = new Date(now); end.setHours(23, 59, 59, 999);
+    } else if (historyPeriod === 'month') {
+      start = new Date(now.getFullYear(), now.getMonth(), 1);
+      end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+    } else if (historyPeriod === 'custom') {
+      if (historyStartDate) { const d = new Date(historyStartDate); d.setMinutes(d.getMinutes() + d.getTimezoneOffset()); start = d; }
+      if (historyEndDate) { const d = new Date(historyEndDate); d.setMinutes(d.getMinutes() + d.getTimezoneOffset()); d.setHours(23, 59, 59, 999); end = d; }
+    }
+    return { start, end };
+  }, [historyPeriod, historyStartDate, historyEndDate]);
+
+  // Apenas comandas PAGAS dentro do período selecionado (exclui canceladas, abertas e datas fora do filtro)
+  const filteredPaidOrders = useMemo(() => {
+    return (data.orders || []).filter((order: any) => {
+      if (order.status !== 'paid') return false;
+      const dt = new Date(order.closed_at || order.created_at);
+      if (historyPeriodBounds.start && dt < historyPeriodBounds.start) return false;
+      if (historyPeriodBounds.end && dt > historyPeriodBounds.end) return false;
+      return true;
+    });
+  }, [data.orders, historyPeriodBounds]);
+
+  // Transações dentro do período selecionado (para Resumo)
+  const filteredPeriodTransactions = useMemo(() => {
+    return (data.transactions || []).filter((t: any) => {
+      const dt = new Date(t.created_at);
+      if (historyPeriodBounds.start && dt < historyPeriodBounds.start) return false;
+      if (historyPeriodBounds.end && dt > historyPeriodBounds.end) return false;
+      return true;
+    });
+  }, [data.transactions, historyPeriodBounds]);
+
+  // 1. Payment Methods: agrupa transações do período por método (unificando legado 'card' em 'credit')
+  const paymentMethods = filteredPeriodTransactions.reduce((acc: any, t: any) => {
+    const normalizedMethod = t.method === 'card' ? 'credit' : t.method;
+    acc[normalizedMethod] = (acc[normalizedMethod] || 0) + Number(t.amount || 0);
     return acc;
   }, {}) || {};
 
-  // 2. Products Sold: iterate orders -> items -> group by product_name
-  const productSalesMap = data.orders?.reduce((acc: any, order: any) => {
+  // 2. Products Sold: apenas pedidos PAGOS dentro do período filtrado
+  const productSalesMap = filteredPaidOrders.reduce((acc: any, order: any) => {
     order.items?.forEach((item: any) => {
        const name = item.products?.name || `ID ${item.product_id}`;
        if (!acc[name]) acc[name] = { quantity: 0, revenue: 0 };
-       acc[name].quantity += item.quantity;
-       acc[name].revenue += item.quantity * item.price_at_time;
+       acc[name].quantity += Number(item.quantity || 0);
+       acc[name].revenue += Number(item.quantity || 0) * Number(item.price_at_time || 0);
     });
     return acc;
   }, {}) || {};
@@ -1680,8 +1860,11 @@ function History() {
 
   const totalViewDetails = viewDetailsOrder?.items?.reduce((acc: number, item: any) => acc + (item.price_at_time * item.quantity), 0) || 0;
 
-  // 4. Cashier sessions with calculated stats
+  // 4. Cashier sessions with calculated stats (separa Taxa de Serviço 10% de Couvert Artístico!)
   const cashierStats = useMemo(() => {
+    const parsedServicePct = parseFloat(settings?.service_fee_pct || '0');
+    const effectiveServiceRate = (parsedServicePct > 0 ? parsedServicePct : 10) / 100;
+
     return (data.cashier_sessions || []).map((session: any) => {
       const sessionStart = new Date(session.opened_at);
       const sessionEnd = session.closed_at ? new Date(session.closed_at) : new Date();
@@ -1693,29 +1876,45 @@ function History() {
         return t >= sessionStart && t <= sessionEnd;
       });
 
-      // IDs of included orders (to filter matching transactions)
-      const includedOrderIds = new Set(sessionOrders.map((o: any) => o.id));
-
-      // Gross = sum of items sold (product value only)
-      let gross = 0;
-      let cmv = 0;
-      sessionOrders.forEach((o: any) => {
-        o.items?.forEach((item: any) => {
-          gross += (item.quantity || 0) * (item.price_at_time || 0);
-          cmv += (item.quantity || 0) * (item.cost_at_time || 0);
-        });
+      const txByOrderId: Record<number, number> = {};
+      (data.transactions || []).forEach((tx: any) => {
+        txByOrderId[tx.order_id] = (txByOrderId[tx.order_id] || 0) + Number(tx.amount || 0);
       });
 
-      // Taxa = total collected minus product value (includes service charge)
-      const sessionTxTotal = (data.transactions || [])
-        .filter((tx: any) => includedOrderIds.has(tx.order_id))
-        .reduce((acc: number, tx: any) => acc + Number(tx.amount), 0);
-      const taxa = Math.max(0, sessionTxTotal - gross);
+      let gross = 0;
+      let cmv = 0;
+      let taxa = 0;
+      let couvert = 0;
 
-      const net = gross + taxa - cmv;
-      return { ...session, gross, taxa, cmv, net };
-    }).filter((s: any) => s.gross > 0 || s.cmv > 0);
-  }, [data]);
+      sessionOrders.forEach((o: any) => {
+        let orderGross = 0;
+        let orderCmv = 0;
+        o.items?.forEach((item: any) => {
+          orderGross += (item.quantity || 0) * (item.price_at_time || 0);
+          orderCmv += (item.quantity || 0) * (item.cost_at_time || 0);
+        });
+        const discPct = Number(o.discount_percentage || 0);
+        const discCap = Number(o.discount_cap || 0);
+        const discBase = discCap > 0 ? Math.min(orderGross, discCap) : orderGross;
+        const orderDiscount = discPct > 0 ? discBase * (discPct / 100) : 0;
+        const orderNet = Math.max(0, orderGross - orderDiscount);
+
+        const orderPaid = txByOrderId[o.id] || 0;
+        const excess = Math.max(0, orderPaid - orderNet);
+        const maxExpectedService = orderNet * effectiveServiceRate;
+        const orderTaxa = Math.min(excess, maxExpectedService);
+        const orderCouvert = Math.max(0, excess - orderTaxa);
+
+        gross += orderNet;
+        cmv += orderCmv;
+        taxa += orderTaxa;
+        couvert += orderCouvert;
+      });
+
+      const net = gross + taxa + couvert - cmv;
+      return { ...session, gross, taxa, couvert, cmv, net };
+    }).filter((s: any) => s.gross > 0 || s.cmv > 0 || s.couvert > 0);
+  }, [data, settings]);
 
   const cashierTotals = useMemo(() => cashierStats.reduce(
     (acc: any, s: any) => ({ gross: acc.gross + s.gross, taxa: acc.taxa + s.taxa, cmv: acc.cmv + s.cmv, net: acc.net + s.net }),
@@ -1907,11 +2106,11 @@ function History() {
                  <div className="bg-slate-800/50 border border-slate-700 p-4 rounded-xl">
                    <p className="text-sm text-slate-400">Total Faturado</p>
                    <h3 className="text-3xl font-bold text-emerald-400 mt-1">R$ {Number(Object.values(paymentMethods).reduce((a:any,b:any)=>a+Number(b), 0)).toFixed(2)}</h3>
-                   <p className="text-xs text-slate-500 mt-1">{data.transactions?.length || 0} transações</p>
+                   <p className="text-xs text-slate-500 mt-1">{filteredPeriodTransactions.length} transações</p>
                  </div>
                  <div className="bg-slate-800/50 border border-slate-700 p-4 rounded-xl">
-                   <p className="text-sm text-slate-400">Total de Pedidos</p>
-                   <h3 className="text-3xl font-bold text-blue-400 mt-1">{data.orders?.length || 0} comandas</h3>
+                   <p className="text-sm text-slate-400">Total de Pedidos Pagos</p>
+                   <h3 className="text-3xl font-bold text-blue-400 mt-1">{filteredPaidOrders.length} comandas</h3>
                  </div>
                  <div className="bg-slate-800/50 border border-slate-700 p-4 rounded-xl">
                    <p className="text-sm text-slate-400">Produtos Vendidos</p>
@@ -1921,12 +2120,15 @@ function History() {
 
                <h3 className="text-lg font-bold mt-8 border-b border-slate-800 pb-2">Formas de Pagamento</h3>
                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                 {Object.entries(paymentMethods).map(([method, total]: [string, any]) => (
-                   <div key={method} className="bg-slate-800 p-4 rounded-xl border border-slate-700 text-center">
-                     <p className="uppercase text-xs font-bold text-slate-400 mb-1">{method === 'cash' ? 'Dinheiro' : method}</p>
-                     <p className="text-xl font-bold text-emerald-400">R$ {Number(total).toFixed(2)}</p>
-                   </div>
-                 ))}
+                 {Object.entries(paymentMethods).map(([method, total]: [string, any]) => {
+                   const labelMap: Record<string, string> = { cash: 'Dinheiro', debit: 'Débito', credit: 'Crédito', pix: 'PIX' };
+                   return (
+                     <div key={method} className="bg-slate-800 p-4 rounded-xl border border-slate-700 text-center">
+                       <p className="uppercase text-xs font-bold text-slate-400 mb-1">{labelMap[method] || method}</p>
+                       <p className="text-xl font-bold text-emerald-400">R$ {Number(total).toFixed(2)}</p>
+                     </div>
+                   );
+                 })}
                  {Object.keys(paymentMethods).length === 0 && <p className="text-slate-500 col-span-full">Nenhum pagamento registrado neste período.</p>}
                </div>
              </div>
@@ -1982,7 +2184,7 @@ function History() {
                       <th className="px-4 py-3">Abertura</th>
                       <th className="px-4 py-3">Fechamento</th>
                       <th className="px-4 py-3 text-right">Saldo Inicial</th>
-                      <th className="px-4 py-3 text-right">Dinheiro</th>
+                      <th className="px-4 py-3 text-right">Vendas Dinheiro</th>
                       <th className="px-4 py-3 text-right">Crédito</th>
                       <th className="px-4 py-3 text-right">Débito</th>
                       <th className="px-4 py-3 text-right">PIX</th>
@@ -2007,7 +2209,7 @@ function History() {
                       const creditSales = sumMethod('credit') + sumMethod('card');
                       const debitSales  = sumMethod('debit');
                       const pixSales    = sumMethod('pix');
-                      const dinheiro    = Number(c.initial_balance || 0) + Number(c.total_supplies || 0) + cashSales;
+                      const dinheiro    = cashSales;
                       const sessionStat = cashierStats.find((s: any) => s.id === c.id);
 
                       const openDiff = Number(c.opening_difference || 0);
@@ -2217,22 +2419,35 @@ function History() {
                       <div className="text-2xl font-bold text-amber-400">- R$ {dreData.employeesExpense.toFixed(2)}</div>
                     </div>
                     <div className="bg-slate-900/50 border border-slate-800 rounded-xl p-4">
-                      <div className="text-sm text-slate-400 mb-1">Compras de Estoque</div>
-                      <div className="text-2xl font-bold text-orange-400">- R$ {dreData.totalPurchases.toFixed(2)}</div>
+                      <div className="text-sm text-slate-400 mb-1">Compras de Estoque (Reposição)</div>
+                      <div className="text-2xl font-bold text-orange-400">R$ {dreData.totalPurchases.toFixed(2)}</div>
+                      <div className="text-[10px] text-slate-500 mt-1">Informativo (não duplica o CMV)</div>
                     </div>
                     <div className="bg-slate-900/50 border border-slate-800 rounded-xl p-4">
                       <div className="text-sm text-slate-400 mb-1">Despesas Operacionais</div>
                       <div className="text-2xl font-bold text-red-300">- R$ {dreData.operationalExpense.toFixed(2)}</div>
                     </div>
-                    <div className="col-span-1 md:col-span-2 lg:col-span-3 bg-slate-900 border border-slate-700 rounded-xl p-4 flex items-center justify-between">
-                      <div>
-                        <div className="text-sm text-slate-400 mb-1">Lucro Líquido do Período</div>
-                        <div className="text-sm text-slate-500">Receita - (CMV + Pagamentos + Compras + Operacional)</div>
-                      </div>
-                      <div className={`text-4xl font-black ${(dreData.revenue - dreData.cmv - dreData.employeesExpense - dreData.totalPurchases - dreData.operationalExpense) >= 0 ? 'text-emerald-400' : 'text-red-500'}`}>
-                        R$ {(dreData.revenue - dreData.cmv - dreData.employeesExpense - dreData.totalPurchases - dreData.operationalExpense).toFixed(2)}
-                      </div>
-                    </div>
+                    {(() => {
+                      const economicNetProfit = dreData.revenue - dreData.cmv - dreData.employeesExpense - dreData.operationalExpense;
+                      const cashFlowBalance = dreData.revenue - dreData.totalPurchases - dreData.employeesExpense - dreData.operationalExpense;
+                      return (
+                        <div className="col-span-1 md:col-span-2 lg:col-span-3 bg-slate-900 border border-slate-700 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+                          <div>
+                            <div className="text-sm text-slate-300 font-bold mb-0.5">Lucro Líquido Econômico (DRE Real)</div>
+                            <div className="text-xs text-slate-500">Receita − (CMV + Funcionários + Despesas Operacionais)</div>
+                            <div className="text-xs text-slate-400 mt-1.5">
+                              Fluxo de Caixa no período (Entradas − Compras − Equipe − Operacional):{' '}
+                              <strong className={cashFlowBalance >= 0 ? 'text-blue-400 font-mono' : 'text-amber-400 font-mono'}>
+                                R$ {cashFlowBalance.toFixed(2)}
+                              </strong>
+                            </div>
+                          </div>
+                          <div className={`text-4xl font-black font-mono ${economicNetProfit >= 0 ? 'text-emerald-400' : 'text-red-500'}`}>
+                            R$ {economicNetProfit.toFixed(2)}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mt-8">
@@ -2980,10 +3195,11 @@ function History() {
                   </div>
                   <div className="flex items-center gap-3">
                     <p className="font-bold text-slate-300">R$ {(item.quantity * item.price_at_time).toFixed(2)}</p>
-                    {viewDetailsOrder.status !== 'paid' && (
+                    {viewDetailsOrder.status === 'open' && (
                       <button
                         onClick={async () => {
-                          if (!confirm(`Remover "${item.product_name}" da comanda?`)) return;
+                          const itemLabel = item.product_name || item.products?.name || `Produto #${item.product_id}`;
+                          if (!confirm(`Remover "${itemLabel}" da comanda?`)) return;
                           try {
                             await api.removeOrderItem(viewDetailsOrder.id, item.id);
                             const updated = await api.getOrder(viewDetailsOrder.pulseira);
@@ -3920,6 +4136,7 @@ function Products() {
   const [unselectedCategories, setUnselectedCategories] = useState<number[]>([]);
   const [isImporting, setIsImporting] = useState(false);
   const [stockVariations, setStockVariations] = useState<{ id: string, qty: number, size: number, totalPrice: number }[]>([]);
+  const [batchesManuallyEdited, setBatchesManuallyEdited] = useState(false);
   const [purchaseUnit, setPurchaseUnit] = useState('');
   const [saleUnit, setSaleUnit] = useState('un');
   const [packageFormat, setPackageFormat] = useState('Garrafa');
@@ -3949,8 +4166,9 @@ function Products() {
       baseUnit = 'un';
     }
 
+    const { batches: _ignoreBatchesVol, ...productWithoutBatchesVol } = product;
     await api.saveProduct({
-      ...product,
+      ...productWithoutBatchesVol,
       bottle_volume_ml: convertedVol,
       unit_conversion_factor: convertedVol,
       unit: baseUnit
@@ -3971,10 +4189,11 @@ function Products() {
     
     if (value === product[field]) return;
     
+    const { batches: _ignoreBatchesInline, ...productWithoutBatchesInline } = product;
     if (field === 'stock') {
-      await api.saveProduct({ ...product, stock: value, stock_bottles: value });
+      await api.saveProduct({ ...productWithoutBatchesInline, stock: value, stock_bottles: Math.floor(Number(value) || 0) });
     } else {
-      await api.saveProduct({ ...product, [field]: value });
+      await api.saveProduct({ ...productWithoutBatchesInline, [field]: value });
     }
     const allProducts = await api.getProducts();
     setProducts(allProducts);
@@ -4067,9 +4286,9 @@ function Products() {
 
           const productData: any = {
             name: row.Nome,
-            price: parseFloat(row.Preço) || 0,
-            cost_price: parseFloat(row['Preço de Custo'] || row.Custo) || 0,
-            stock: parseFloat(row.Estoque) || 0,
+            price: parseBrNumber(row.Preço),
+            cost_price: parseBrNumber(row['Preço de Custo'] || row.Custo),
+            stock: parseBrNumber(row.Estoque),
             unit: row.Unidade || 'un',
             active: row.Ativo === 'S' || row.Ativo === 'Sim' || row.Ativo === true,
             type: row.Tipo === 'Variável' ? 'variable' : (row.Tipo === 'Composição' ? 'composition' : 'simple'),
@@ -4284,11 +4503,12 @@ function Products() {
       setPackageSize('1');
       setPackageUnit('L');
     }
+    setBatchesManuallyEdited(false);
   }, [editingProduct, products]);
 
-  // Automate calculator updates to main form fields
+  // Automate calculator updates to main form fields (apenas quando o usuário editar lotes manualmente — nunca ao abrir o produto!)
   useEffect(() => {
-    if (stockVariations.length > 0) {
+    if (batchesManuallyEdited && stockVariations.length > 0) {
       const totalStock = stockVariations.reduce((sum, v) => sum + (v.qty * v.size), 0);
       const totalPrice = stockVariations.reduce((sum, v) => sum + v.totalPrice, 0);
       const avgCost = totalStock > 0 ? (totalPrice / totalStock) : 0;
@@ -4300,7 +4520,7 @@ function Products() {
       if (stockInput) stockInput.value = totalStock.toString();
       if (costInput) costInput.value = avgCost.toFixed(2);
     }
-  }, [stockVariations]);
+  }, [stockVariations, batchesManuallyEdited]);
 
   const loadProducts = () => api.getProducts().then(setProducts);
   const loadCategories = () => api.getCategories().then(setCategories);
@@ -4349,6 +4569,7 @@ function Products() {
       let baseCost = 0;
       ingredients.forEach((ing: any) => {
         const linked = products.find(p => p.id === ing.ingredient_id);
+        const type = getProductMeasurementType(linked);
         const vol = getProductVolume(linked);
         const qty = parseBrNumber(ing.quantity);
         const compUnits = getCompatibleUnits(linked);
@@ -4358,7 +4579,7 @@ function Products() {
         else if (unit === 'L') frac = (qty * 1000) / (vol > 1 ? vol : 1000);
         else if (unit === 'g' && vol > 1) frac = qty / vol;
         else if (unit === 'kg') frac = (qty * 1000) / (vol > 1 ? vol : 1000);
-        else if (unit === 'un' && vol > 1) frac = qty / vol;
+        else if (unit === 'un' && type === 'package_unit' && vol > 1) frac = qty / vol;
         baseCost += frac * (linked?.cost_price || 0);
       });
 
@@ -4369,8 +4590,18 @@ function Products() {
         if (items.length > 0) {
           const itemCosts = items.map((i: any) => {
             const linked = products.find(p => p.id === i.linked_product_id);
-            const qty = parseBrNumber(i.quantity) > 0 ? parseBrNumber(i.quantity) : 1;
-            return (linked?.cost_price || 0) * qty;
+            const type = getProductMeasurementType(linked);
+            const vol = getProductVolume(linked);
+            const compUnits = getCompatibleUnits(linked);
+            const unit = i.unit || compUnits[0]?.value || 'un';
+            const rawQty = parseBrNumber(i.quantity) > 0 ? parseBrNumber(i.quantity) : 1;
+            let frac = rawQty;
+            if (unit === 'ml' && vol > 1) frac = rawQty / vol;
+            else if (unit === 'L') frac = (rawQty * 1000) / (vol > 1 ? vol : 1000);
+            else if (unit === 'g' && vol > 1) frac = rawQty / vol;
+            else if (unit === 'kg') frac = (rawQty * 1000) / (vol > 1 ? vol : 1000);
+            else if (unit === 'un' && type === 'package_unit' && vol > 1) frac = rawQty / vol;
+            return (linked?.cost_price || 0) * frac;
           }).filter((c: number) => c > 0);
 
           const avgCost = itemCosts.length > 0 
@@ -4443,7 +4674,7 @@ function Products() {
           savedQty = qty / vol;
         } else if (unit === 'kg') {
           savedQty = (qty * 1000) / (vol > 1 ? vol : 1000);
-        } else if (unit === 'un' && vol > 1) {
+        } else if (unit === 'un' && type === 'package_unit' && vol > 1) {
           savedQty = qty / vol;
         } else {
           savedQty = qty;
@@ -4481,7 +4712,7 @@ function Products() {
           savedQty = qty / vol;
         } else if (unit === 'kg') {
           savedQty = (qty * 1000) / (vol > 1 ? vol : 1000);
-        } else if (unit === 'un' && vol > 1) {
+        } else if (unit === 'un' && type === 'package_unit' && vol > 1) {
           savedQty = qty / vol;
         } else {
           savedQty = qty;
@@ -5554,7 +5785,10 @@ function Products() {
                     </h4>
                     <button
                       type="button"
-                      onClick={() => setStockVariations([...stockVariations, { id: Math.random().toString(), qty: 1, size: 1, totalPrice: 0 }])}
+                      onClick={() => {
+                        setBatchesManuallyEdited(true);
+                        setStockVariations([...stockVariations, { id: Math.random().toString(), qty: 1, size: 1, totalPrice: 0 }]);
+                      }}
                       className="text-[10px] bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 rounded-lg font-bold transition-all shadow-lg shadow-blue-900/30 flex items-center gap-1"
                     >
                       <Plus size={12} /> Adicionar Lote
@@ -5583,7 +5817,8 @@ function Products() {
                                   value={v.qty}
                                   onChange={(e) => {
                                     const newVars = [...stockVariations];
-                                    newVars[idx].qty = parseFloat(e.target.value) || 0;
+                                    newVars[idx].qty = parseBrNumber(e.target.value);
+                                    setBatchesManuallyEdited(true);
                                     setStockVariations(newVars);
                                   }}
                                   className="w-full bg-slate-800/50 border border-slate-700/50 rounded-md px-2 py-1 outline-none focus:ring-1 focus:ring-blue-500 text-white font-mono"
@@ -5596,7 +5831,8 @@ function Products() {
                                   value={v.size}
                                   onChange={(e) => {
                                     const newVars = [...stockVariations];
-                                    newVars[idx].size = parseFloat(e.target.value) || 0;
+                                    newVars[idx].size = parseBrNumber(e.target.value);
+                                    setBatchesManuallyEdited(true);
                                     setStockVariations(newVars);
                                   }}
                                   className="w-full bg-slate-800/50 border border-slate-700/50 rounded-md px-2 py-1 outline-none focus:ring-1 focus:ring-blue-500 text-white font-mono"
@@ -5611,7 +5847,8 @@ function Products() {
                                     value={v.totalPrice}
                                     onChange={(e) => {
                                       const newVars = [...stockVariations];
-                                      newVars[idx].totalPrice = parseFloat(e.target.value) || 0;
+                                      newVars[idx].totalPrice = parseBrNumber(e.target.value);
+                                      setBatchesManuallyEdited(true);
                                       setStockVariations(newVars);
                                     }}
                                     className="w-full bg-slate-800/50 border border-slate-700/50 rounded-md pl-7 pr-2 py-1 outline-none focus:ring-1 focus:ring-blue-500 text-white font-mono"
@@ -5624,7 +5861,10 @@ function Products() {
                               <td className="px-1 py-2 text-center">
                                 <button
                                   type="button"
-                                  onClick={() => setStockVariations(stockVariations.filter((_, i) => i !== idx))}
+                                  onClick={() => {
+                                    setBatchesManuallyEdited(true);
+                                    setStockVariations(stockVariations.filter((_, i) => i !== idx));
+                                  }}
                                   className="text-red-500/50 hover:text-red-400 transition-colors"
                                 >
                                   <Trash2 size={14} />
@@ -5733,7 +5973,9 @@ function Products() {
                               className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm outline-none text-slate-200 focus:border-blue-500"
                             >
                               <option value="">Selecione um produto...</option>
-                              {selectableProducts.map(p => {
+                              {selectableProducts
+                                .filter(p => p.type !== 'composition' || p.id === ing.ingredient_id)
+                                .map(p => {
                                 const vol = getProductVolume(p);
                                 const pType = getProductMeasurementType(p);
                                 const labelVol = pType === 'liquid' && vol > 1 ? ` [${vol >= 1000 && vol % 1000 === 0 ? vol / 1000 + 'L' : vol + 'ml'}]` :
@@ -5813,7 +6055,7 @@ function Products() {
                                         <strong className="text-white">{qtyNum} kg</strong> (= {frac} {fmt})
                                       </span>
                                     );
-                                  } else if (currentUnit === 'un' && vol > 1) {
+                                  } else if (currentUnit === 'un' && type === 'package_unit' && vol > 1) {
                                     const frac = (qtyNum / vol).toFixed(2);
                                     return (
                                       <span>
@@ -5861,7 +6103,7 @@ function Products() {
                                   else if (currentUnit === 'L') frac = (qtyNum * 1000) / (vol > 1 ? vol : 1000);
                                   else if (currentUnit === 'g' && vol > 1) frac = qtyNum / vol;
                                   else if (currentUnit === 'kg') frac = (qtyNum * 1000) / (vol > 1 ? vol : 1000);
-                                  else if (currentUnit === 'un' && vol > 1) frac = qtyNum / vol;
+                                  else if (currentUnit === 'un' && type === 'package_unit' && vol > 1) frac = qtyNum / vol;
                                   const costTotal = frac * costUnit;
                                   return (
                                     <span>
@@ -6022,7 +6264,9 @@ function Products() {
                                   className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs font-medium text-slate-200 outline-none focus:border-blue-500"
                                 >
                                   <option value="">Selecione o produto...</option>
-                                  {selectableProducts.map(p => {
+                                  {selectableProducts
+                                .filter(p => p.type !== 'composition' || p.id === ing.ingredient_id)
+                                .map(p => {
                                     const vol = getProductVolume(p);
                                     const pType = getProductMeasurementType(p);
                                     const labelVol = pType === 'liquid' && vol > 1 ? ` [${vol >= 1000 && vol % 1000 === 0 ? vol / 1000 + 'L' : vol + 'ml'}]` :
@@ -6113,7 +6357,7 @@ function Products() {
                                             <strong className="text-white">{qtyNum} kg</strong> (= {frac} {fmt})
                                           </span>
                                         );
-                                      } else if (currentUnit === 'un' && vol > 1) {
+                                      } else if (currentUnit === 'un' && type === 'package_unit' && vol > 1) {
                                         const frac = (qtyNum / vol).toFixed(2);
                                         return (
                                           <span>
@@ -6233,8 +6477,14 @@ function Stock() {
   }, []);
 
   const updateStock = async (product: any, delta: number) => {
-    const newStock = Math.max(0, (product.stock || 0) + delta);
-    await api.saveProduct({ ...product, stock: newStock });
+    const newStock = Math.max(0, parseFloat(((Number(product.stock) || 0) + delta).toFixed(4)));
+    const { batches: _ignoreBatchesStock, ...productWithoutBatches } = product;
+    const isBottle = (product.category_name || '') === 'Garrafa' || Number(product.bottle_volume_ml || 0) > 1;
+    await api.saveProduct({
+      ...productWithoutBatches,
+      stock: newStock,
+      ...(isBottle ? { stock_bottles: Math.floor(newStock) } : {})
+    });
     api.getProducts().then(setProducts);
   };
 
@@ -6258,7 +6508,7 @@ function Stock() {
       );
     }
     const stockVal = product.stock || 0;
-    const label = product.category === 'Garrafa' && product.bottle_volume_ml
+    const label = (product.category_name === 'Garrafa' || product.category === 'Garrafa') && product.bottle_volume_ml
       ? `${Math.floor(stockVal)} un | ${Math.round((stockVal % 1) * product.bottle_volume_ml)}ml`
       : String(stockVal);
     return (
@@ -6298,7 +6548,7 @@ function Stock() {
               <div className="flex justify-between items-center px-4 py-3 gap-3">
                 <div className="min-w-0">
                   <span className="font-bold text-slate-200">{product.name}</span>
-                  {product.category && <span className="ml-2 text-xs text-slate-500">{product.category}</span>}
+                  {(product.category_name || product.category) && <span className="ml-2 text-xs text-slate-500">{product.category_name || product.category}</span>}
                   {product.type === 'composition' && <span className="ml-2 text-xs text-blue-400 bg-blue-500/10 px-1.5 py-0.5 rounded">Composição</span>}
                   {product.type === 'variable' && <span className="ml-2 text-xs text-purple-400 bg-purple-500/10 px-1.5 py-0.5 rounded">{variants.length} variações</span>}
                 </div>
@@ -6488,136 +6738,7 @@ function Cashier({ stats }: { stats: any }) {
 
   const handlePrintReceipt = () => {
     if (!closedSessionData) return;
-
-    const session = closedSessionData;
-    const dateClose = new Date(session.closed_at).toLocaleString('pt-BR');
-    const dateOpen = session.opened_at ? new Date(session.opened_at).toLocaleString('pt-BR') : '-';
-    const initial = Number(session.initial_balance) || 0;
-    const supplies = Number(session.total_supplies) || 0;
-    const sangrias = Number(session.total_sangrias) || 0;
-    const cashSales = Number(session.total_cash_sales) || 0;
-    const expectedCash = Number(session.expected_closing_cash ?? (initial + supplies + cashSales - sangrias)) || 0;
-    const countedCash = Number(session.counted_closing_cash ?? expectedCash) || 0;
-    const openDiff = Number(session.opening_difference) || 0;
-    const closeDiff = Number(session.closing_difference) || 0;
-    const withdrawal = Number(session.closing_withdrawal ?? session.amortization) || 0;
-    const finalCashInDrawer = Number(session.final_balance) || 0;
-
-    const pixSales = Number(session.total_pix_sales) || 0;
-    const debitSales = Number(session.total_debit_sales) || 0;
-    const creditSales = Number(session.total_credit_sales) || 0;
-    const totalEletronic = pixSales + debitSales + creditSales;
-    const totalRevenue = Number(session.total_revenue) || (cashSales + totalEletronic);
-    const cashByEmp: Array<{ name: string; amount: number }> = Array.isArray(session.cash_by_employee) ? session.cash_by_employee : [];
-
-    const content = `
-      <div style="font-family: monospace; width: 300px; padding: 15px; font-size: 12px; color: #000; line-height: 1.4;">
-        <h2 style="text-align: center; margin: 0 0 5px 0; font-size: 16px;">FECHAMENTO DE CAIXA</h2>
-        <p style="text-align: center; margin: 0 0 12px 0; font-weight: bold;">${settings.establishment_name || 'BARAGEM POS'}</p>
-        
-        <div style="font-size: 11px; margin-bottom: 10px;">
-          <div><b>Abertura:</b> ${dateOpen} ${session.opened_by ? `(${session.opened_by})` : ''}</div>
-          <div><b>Fechamento:</b> ${dateClose} ${session.closed_by ? `(${session.closed_by})` : ''}</div>
-        </div>
-
-        ${Math.abs(openDiff) >= 0.01 ? `
-          <div style="border: 1px solid #000; padding: 6px; margin-bottom: 8px; font-size: 11px;">
-            <b>⚠️ DIVERGÊNCIA NA ABERTURA:</b><br/>
-            ${openDiff < 0 ? `FALTA DE -R$ ${Math.abs(openDiff).toFixed(2)}` : `SOBRA DE +R$ ${openDiff.toFixed(2)}`}<br/>
-            ${session.opening_divergence_note ? `Motivo: ${session.opening_divergence_note}` : ''}
-          </div>
-        ` : ''}
-        
-        <hr style="border-top: 1px dashed #000; margin: 8px 0;">
-        <div style="font-weight: bold; text-transform: uppercase; margin-bottom: 6px;">1. MOVIMENTO DE GAVETA (DINHEIRO)</div>
-        <div style="display: flex; justify-content: space-between;">
-          <span>(+) Abertura (Fundo):</span>
-          <span>R$ ${initial.toFixed(2)}</span>
-        </div>
-        ${supplies > 0 ? `
-        <div style="display: flex; justify-content: space-between;">
-          <span>(+) Reforços de Troco:</span>
-          <span>R$ ${supplies.toFixed(2)}</span>
-        </div>` : ''}
-        <div style="display: flex; justify-content: space-between;">
-          <span>(+) Vendas em Dinheiro:</span>
-          <span>R$ ${cashSales.toFixed(2)}</span>
-        </div>
-        ${sangrias > 0 ? `
-        <div style="display: flex; justify-content: space-between;">
-          <span>(-) Sangrias no Turno:</span>
-          <span>- R$ ${sangrias.toFixed(2)}</span>
-        </div>` : ''}
-        <div style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dotted #666; padding-top: 3px; margin-top: 3px;">
-          <span>(=) Esperado na Gaveta:</span>
-          <span>R$ ${expectedCash.toFixed(2)}</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; font-weight: bold;">
-          <span>Contado Real (Físico):</span>
-          <span>R$ ${countedCash.toFixed(2)}</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; font-weight: bold;">
-          <span>Diferença (Quebra):</span>
-          <span>${Math.abs(closeDiff) < 0.01 ? 'BATIDO (R$ 0.00)' : (closeDiff < 0 ? `FALTA -R$ ${Math.abs(closeDiff).toFixed(2)}` : `SOBRA +R$ ${closeDiff.toFixed(2)}`)}</span>
-        </div>
-        ${session.closing_divergence_note ? `<div style="font-size: 10px; margin-top: 2px;">Obs: ${session.closing_divergence_note}</div>` : ''}
-        <div style="display: flex; justify-content: space-between; margin-top: 4px;">
-          <span>(-) Retirada no Fechamento:</span>
-          <span>- R$ ${withdrawal.toFixed(2)}</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; font-size: 14px; font-weight: bold; border-top: 1px dashed #000; padding-top: 4px; margin-top: 4px;">
-          <span>FICA NA GAVETA (PRÓX. DIA):</span>
-          <span>R$ ${finalCashInDrawer.toFixed(2)}</span>
-        </div>
-
-        ${cashByEmp.length > 0 ? `
-          <hr style="border-top: 1px dashed #000; margin: 10px 0 6px 0;">
-          <div style="font-weight: bold; font-size: 11px; margin-bottom: 4px;">DINHEIRO POR OPERADOR:</div>
-          ${cashByEmp.map(e => `<div style="display:flex; justify-content:space-between; font-size:11px;"><span>${e.name}:</span><span>R$ ${e.amount.toFixed(2)}</span></div>`).join('')}
-        ` : ''}
-
-        <hr style="border-top: 1px dashed #000; margin: 12px 0 8px 0;">
-        <div style="font-weight: bold; text-transform: uppercase; margin-bottom: 6px;">2. PAGAMENTOS ELETRÔNICOS</div>
-        <div style="display: flex; justify-content: space-between;">
-          <span>Vendas via PIX:</span>
-          <span>R$ ${pixSales.toFixed(2)}</span>
-        </div>
-        <div style="display: flex; justify-content: space-between;">
-          <span>Vendas Cartão Débito:</span>
-          <span>R$ ${debitSales.toFixed(2)}</span>
-        </div>
-        <div style="display: flex; justify-content: space-between;">
-          <span>Vendas Cartão Crédito:</span>
-          <span>R$ ${creditSales.toFixed(2)}</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dotted #666; padding-top: 3px; margin-top: 3px;">
-          <span>Subtotal Eletrônico:</span>
-          <span>R$ ${totalEletronic.toFixed(2)}</span>
-        </div>
-
-        <hr style="border-top: 1px dashed #000; margin: 12px 0 8px 0;">
-        <div style="display: flex; justify-content: space-between; font-size: 14px; font-weight: 900;">
-          <span>TOTAL FATURADO NO DIA:</span>
-          <span>R$ ${totalRevenue.toFixed(2)}</span>
-        </div>
-
-        <br><br>
-        <div style="text-align: center; border-top: 1px solid #000; width: 85%; margin: 0 auto; padding-top: 5px;">
-          <span style="font-size: 10px;">Assinatura do Responsável</span>
-        </div>
-      </div>
-    `;
-
-    const printWindow = window.open('', '_blank');
-    if (printWindow) {
-      printWindow.document.write(`
-        <html>
-          <head><title>Recibo de Fechamento</title></head>
-          <body onload="window.print(); window.close();">${content}</body>
-        </html>
-      `);
-      printWindow.document.close();
-    }
+    printCashierReceipt(closedSessionData, settings.establishment_name);
   };
 
   if (loading) return <div className="text-center py-10 text-slate-500">Carregando status do caixa...</div>;
@@ -7462,6 +7583,8 @@ function Purchases() {
   const [activeReconcileSearchIndex, setActiveReconcileSearchIndex] = useState<number | null>(null);
   const [expandedPhysicalIndex, setExpandedPhysicalIndex] = useState<number | null>(null);
   const [newOrderProductSearch, setNewOrderProductSearch] = useState<string>('');
+  const [isReconciling, setIsReconciling] = useState<boolean>(false);
+  const [customMultRows, setCustomMultRows] = useState<Record<number, boolean>>({});
 
   const handleAddProductToOrder = (prod: any) => {
     const prodVol = getProductVolume(prod);
@@ -7665,8 +7788,8 @@ function Purchases() {
     try {
       await api.deletePurchaseOrder(id);
       loadData();
-    } catch (err) {
-      alert('Erro ao excluir pedido');
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao excluir pedido');
     }
   };
 
@@ -7729,6 +7852,7 @@ function Purchases() {
     setActiveDropdownIndex(null);
     setActiveReconcileSearchIndex(null);
     setExpandedPhysicalIndex(null);
+    setCustomMultRows({});
     setReconcileMode('table');
     setView('reconcile');
   };
@@ -7739,26 +7863,26 @@ function Purchases() {
       const item = { ...newItems[index], ...updates };
 
       // Calculate freight proportion
-      const totalItemsValue = newItems.reduce((acc, i) => acc + ((parseFloat(i.raw_quantity) || 0) * (parseFloat(i.raw_unit_price) || 0)), 0);
-      const freightAmount = parseFloat(editingOrder?.freight_amount) || 0;
-      const itemRawValue = (parseFloat(item.raw_quantity) || 0) * (parseFloat(item.raw_unit_price) || 0);
+      const totalItemsValue = newItems.reduce((acc, i) => acc + (parseBrNumber(i.raw_quantity) * parseBrNumber(i.raw_unit_price)), 0);
+      const freightAmount = parseBrNumber(editingOrder?.freight_amount);
+      const itemRawValue = parseBrNumber(item.raw_quantity) * parseBrNumber(item.raw_unit_price);
       const proportion = totalItemsValue > 0 ? (itemRawValue / totalItemsValue) : 0;
       const freightShare = proportion * freightAmount;
       const totalItemCost = itemRawValue + freightShare;
 
       // If multiplier changed, recalculate reconciled_quantity
       if ('pack_multiplier' in updates) {
-        const mult = parseFloat(updates.pack_multiplier) || 1;
+        const mult = parseBrNumber(updates.pack_multiplier) || 1;
         item.pack_multiplier = mult;
-        item.reconciled_quantity = (parseFloat(item.raw_quantity) || 0) * mult;
+        item.reconciled_quantity = parseBrNumber(item.raw_quantity) * mult;
       }
 
       // Recalculate reconciled_unit_cost based on reconciled_quantity
-      const finalQty = parseFloat(item.reconciled_quantity) || 0;
+      const finalQty = parseBrNumber(item.reconciled_quantity);
       if (finalQty > 0) {
         item.reconciled_unit_cost = totalItemCost / finalQty;
       } else {
-        item.reconciled_unit_cost = parseFloat(item.raw_unit_price) || 0;
+        item.reconciled_unit_cost = parseBrNumber(item.raw_unit_price);
       }
 
       newItems[index] = item;
@@ -7792,6 +7916,7 @@ function Purchases() {
   };
 
   const handleReconcile = async () => {
+    if (isReconciling) return;
     const unlinked = reconcileItems.filter(i => !i.product_id);
     if (unlinked.length > 0) {
       if (!confirm(`Atenção: ${unlinked.length} item(ns) da nota não estão vinculados a nenhum produto interno e serão ignorados. Deseja continuar?`)) {
@@ -7801,24 +7926,18 @@ function Purchases() {
 
     if (!confirm('Confirmar conciliação e auditoria? Isso atualizará o estoque real e registrará eventuais divergências no cofre de perdas.')) return;
 
+    setIsReconciling(true);
     try {
-      await api.reconcilePurchaseOrder(editingOrder.id, reconcileItems);
-
-      // Atualiza fornecedor no pedido se foi alterado
+      // Atualiza apenas o fornecedor ANTES da conciliação (nunca chama savePurchaseOrder que voltava o status para 'pending'!)
       if (editingOrder.supplier_id) {
         try {
-          await api.savePurchaseOrder({
-            id: editingOrder.id,
-            supplier_id: editingOrder.supplier_id,
-            invoice_number: editingOrder.invoice_number,
-            total_amount: editingOrder.total_amount,
-            freight_amount: editingOrder.freight_amount,
-            notes: editingOrder.notes
-          }, reconcileItems);
+          await api.updatePurchaseOrderSupplier(editingOrder.id, editingOrder.supplier_id);
         } catch (supErr) {
-          console.warn('Fornecedor salvo durante conciliação');
+          console.warn('Aviso ao atualizar fornecedor durante conciliação:', supErr);
         }
       }
+
+      await api.reconcilePurchaseOrder(editingOrder.id, reconcileItems);
 
       await loadData();
 
@@ -7835,6 +7954,8 @@ function Purchases() {
     } catch (err: any) {
       console.error(err);
       alert('Erro ao conciliar pedido: ' + (err.message || 'Erro desconhecido'));
+    } finally {
+      setIsReconciling(false);
     }
   };
 
@@ -8465,9 +8586,10 @@ function Purchases() {
             </button>
             <button
               onClick={handleReconcile}
-              className="bg-emerald-600 hover:bg-emerald-500 text-white px-6 py-2.5 rounded-xl font-bold flex items-center gap-2 shadow-lg shadow-emerald-900/30 transition-transform active:scale-95"
+              disabled={isReconciling}
+              className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white px-6 py-2.5 rounded-xl font-bold flex items-center gap-2 shadow-lg shadow-emerald-900/30 transition-transform active:scale-95"
             >
-              <CheckCircle size={20} /> Salvar Conferência
+              <CheckCircle size={20} /> {isReconciling ? 'Salvando...' : 'Salvar Conferência'}
             </button>
           </div>
         </div>
@@ -8520,15 +8642,21 @@ function Purchases() {
                 <tbody className="divide-y divide-slate-800/60">
                   {reconcileItems.map((item, index) => {
                     const selectedProduct = products.find(p => p.id === item.product_id);
-                    const currentStock = selectedProduct ? (parseFloat(selectedProduct.stock) || 0) : 0;
-                    const addedStock = parseFloat(item.reconciled_quantity) || 0;
+                    const currentStock = selectedProduct ? parseBrNumber(selectedProduct.stock) : 0;
+                    const currentCost = selectedProduct ? Math.max(0, parseBrNumber(selectedProduct.cost_price)) : 0;
+                    const addedStock = parseBrNumber(item.reconciled_quantity);
                     const expectedStock = currentStock + addedStock;
-                    const unitCostWithFreight = item.reconciled_unit_cost || 0;
+                    const unitCostWithFreight = parseBrNumber(item.reconciled_unit_cost);
+                    const estimatedAvgCost = addedStock > 0
+                      ? (currentStock <= 0
+                          ? (unitCostWithFreight > 0 ? unitCostWithFreight : currentCost)
+                          : (expectedStock > 0 ? ((currentStock * currentCost) + (addedStock * unitCostWithFreight)) / expectedStock : currentCost))
+                      : currentCost;
 
                     const hasPhysical = item.physical_count !== '' && item.physical_count !== undefined && item.physical_count !== null;
-                    const physicalCount = hasPhysical ? (parseFloat(item.physical_count) || 0) : expectedStock;
+                    const physicalCount = hasPhysical ? parseBrNumber(item.physical_count) : expectedStock;
                     const diff = physicalCount - expectedStock;
-                    const financialLoss = Math.abs(diff) * unitCostWithFreight;
+                    const financialLoss = Math.abs(diff) * Math.max(0, estimatedAvgCost);
 
                     const searchTerm = searchTerms[index] !== undefined ? searchTerms[index] : (item.clean_name || item.raw_name);
                     const filteredProducts = products.filter(p =>
@@ -8698,13 +8826,14 @@ function Purchases() {
                           <td className="px-4 py-3.5 align-top">
                             <div className="space-y-1.5">
                               <select
-                                value={[1, 6, 12, 24].includes(item.pack_multiplier || 1) ? (item.pack_multiplier || 1) : 'custom'}
+                                value={(customMultRows[index] || ![1, 6, 12, 24].includes(item.pack_multiplier || 1)) ? 'custom' : (item.pack_multiplier || 1)}
                                 onChange={(e) => {
                                   const val = e.target.value;
                                   if (val === 'custom') {
-                                    updateReconcileItem(index, { pack_multiplier: item.pack_multiplier || 1 });
+                                    setCustomMultRows(prev => ({ ...prev, [index]: true }));
                                   } else {
-                                    updateReconcileItem(index, { pack_multiplier: parseFloat(val) || 1 });
+                                    setCustomMultRows(prev => ({ ...prev, [index]: false }));
+                                    updateReconcileItem(index, { pack_multiplier: parseBrNumber(val) || 1 });
                                   }
                                 }}
                                 className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-bold outline-none"
@@ -8715,15 +8844,15 @@ function Purchases() {
                                 <option value="24">Caixa c/ 24 unidades</option>
                                 <option value="custom">Outro multiplicador</option>
                               </select>
-                              {![1, 6, 12, 24].includes(item.pack_multiplier || 1) && (
+                              {(customMultRows[index] || ![1, 6, 12, 24].includes(item.pack_multiplier || 1)) && (
                                 <div className="flex items-center gap-1">
                                   <input
                                     type="number"
                                     min="1"
                                     step="any"
-                                    placeholder="Ex: 8"
+                                    placeholder="Ex: 15"
                                     value={item.pack_multiplier || ''}
-                                    onChange={(e) => updateReconcileItem(index, { pack_multiplier: parseFloat(e.target.value) || 1 })}
+                                    onChange={(e) => updateReconcileItem(index, { pack_multiplier: parseBrNumber(e.target.value) || 1 })}
                                     className="w-16 bg-slate-900 border border-blue-500 rounded-lg px-2 py-1 text-xs text-center text-white font-bold"
                                   />
                                   <span className="text-[10px] text-slate-400 font-bold">un/cx</span>
@@ -8807,7 +8936,7 @@ function Purchases() {
                                     </label>
                                     <input
                                       type="number"
-                                      step="1"
+                                      step="any"
                                       placeholder={`Esperado: ${expectedStock} un`}
                                       value={item.physical_count ?? ''}
                                       onChange={(e) => {
@@ -8878,15 +9007,21 @@ function Purchases() {
         <div className="space-y-6">
           {reconcileItems.map((item, index) => {
             const selectedProduct = products.find(p => p.id === item.product_id);
-            const currentStock = selectedProduct ? (parseFloat(selectedProduct.stock) || 0) : 0;
-            const addedStock = parseFloat(item.reconciled_quantity) || 0;
+            const currentStock = selectedProduct ? parseBrNumber(selectedProduct.stock) : 0;
+            const currentCost = selectedProduct ? Math.max(0, parseBrNumber(selectedProduct.cost_price)) : 0;
+            const addedStock = parseBrNumber(item.reconciled_quantity);
             const expectedStock = currentStock + addedStock;
-            const unitCostWithFreight = item.reconciled_unit_cost || 0;
+            const unitCostWithFreight = parseBrNumber(item.reconciled_unit_cost);
+            const estimatedAvgCost = addedStock > 0
+              ? (currentStock <= 0
+                  ? (unitCostWithFreight > 0 ? unitCostWithFreight : currentCost)
+                  : (expectedStock > 0 ? ((currentStock * currentCost) + (addedStock * unitCostWithFreight)) / expectedStock : currentCost))
+              : currentCost;
 
             const hasPhysical = item.physical_count !== '' && item.physical_count !== undefined && item.physical_count !== null;
-            const physicalCount = hasPhysical ? (parseFloat(item.physical_count) || 0) : expectedStock;
+            const physicalCount = hasPhysical ? parseBrNumber(item.physical_count) : expectedStock;
             const diff = physicalCount - expectedStock;
-            const financialLoss = Math.abs(diff) * unitCostWithFreight;
+            const financialLoss = Math.abs(diff) * Math.max(0, estimatedAvgCost);
 
             const searchTerm = searchTerms[index] !== undefined ? searchTerms[index] : item.raw_name;
             const filteredProducts = products.filter(p =>
@@ -9236,13 +9371,14 @@ function Purchases() {
 
                           <div className="flex items-center gap-2">
                             <select
-                              value={[1, 6, 12, 24].includes(item.pack_multiplier || 1) ? (item.pack_multiplier || 1) : 'custom'}
+                              value={(customMultRows[index] || ![1, 6, 12, 24].includes(item.pack_multiplier || 1)) ? 'custom' : (item.pack_multiplier || 1)}
                               onChange={(e) => {
                                 const val = e.target.value;
                                 if (val === 'custom') {
-                                  updateReconcileItem(index, { pack_multiplier: item.pack_multiplier || 1 });
+                                  setCustomMultRows(prev => ({ ...prev, [index]: true }));
                                 } else {
-                                  updateReconcileItem(index, { pack_multiplier: parseFloat(val) || 1 });
+                                  setCustomMultRows(prev => ({ ...prev, [index]: false }));
+                                  updateReconcileItem(index, { pack_multiplier: parseBrNumber(val) || 1 });
                                 }
                               }}
                               className="bg-slate-950 border border-slate-700 focus:border-blue-500 rounded-lg px-3 py-1.5 text-white font-bold text-xs outline-none"
@@ -9254,15 +9390,15 @@ function Purchases() {
                               <option value="custom">Outro (Digitar multiplicador)</option>
                             </select>
 
-                            {(![1, 6, 12, 24].includes(item.pack_multiplier || 1)) && (
+                            {(customMultRows[index] || ![1, 6, 12, 24].includes(item.pack_multiplier || 1)) && (
                               <div className="flex items-center gap-1">
                                 <input
                                   type="number"
                                   min="1"
                                   step="any"
-                                  placeholder="Ex: 8"
+                                  placeholder="Ex: 15"
                                   value={item.pack_multiplier || ''}
-                                  onChange={(e) => updateReconcileItem(index, { pack_multiplier: parseFloat(e.target.value) || 1 })}
+                                  onChange={(e) => updateReconcileItem(index, { pack_multiplier: parseBrNumber(e.target.value) || 1 })}
                                   className="w-16 bg-slate-950 border border-blue-500 rounded-lg px-2 py-1.5 text-center text-white font-bold text-xs outline-none"
                                 />
                                 <span className="text-xs text-slate-400 font-bold">un/cx</span>
@@ -9281,7 +9417,7 @@ function Purchases() {
                               type="number"
                               step="any"
                               value={item.reconciled_quantity}
-                              onChange={(e) => updateReconcileItem(index, { reconciled_quantity: parseFloat(e.target.value) || 0 })}
+                              onChange={(e) => updateReconcileItem(index, { reconciled_quantity: parseBrNumber(e.target.value) })}
                               className="w-full bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-lg p-2.5 text-white font-black text-sm outline-none"
                             />
                             <p className="text-[11px] text-slate-400 mt-1">
@@ -9353,7 +9489,7 @@ function Purchases() {
                             </p>
                             <input
                               type="number"
-                              step="1"
+                              step="any"
                               placeholder="Digite a contagem real..."
                               value={item.physical_count ?? ''}
                               onChange={(e) => {
@@ -9476,9 +9612,10 @@ function Purchases() {
         <div className="flex justify-end pt-4">
           <button
             onClick={handleReconcile}
-            className="bg-emerald-600 hover:bg-emerald-500 text-white px-8 py-3.5 rounded-xl font-bold flex items-center gap-2 shadow-xl shadow-emerald-900/30 text-base"
+            disabled={isReconciling}
+            className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white px-8 py-3.5 rounded-xl font-bold flex items-center gap-2 shadow-xl shadow-emerald-900/30 text-base"
           >
-            <CheckCircle size={22} /> Salvar e Efetivar Estoque
+            <CheckCircle size={22} /> {isReconciling ? 'Salvando...' : 'Salvar e Efetivar Estoque'}
           </button>
         </div>
 

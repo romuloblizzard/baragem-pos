@@ -31,7 +31,15 @@ export function parseBrNumber(val: any): number {
     return isNaN(num) ? 0 : num;
   }
 
-  // Se contiver apenas ponto ou nenhum separador (ex: 0.16 ou 2000 ou 50)
+  // Se contiver apenas ponto ou nenhum separador:
+  // Reconhece milhar brasileiro explícito (ex: '1.000', '2.000', '1.000.000'),
+  // preservando frações decimais reais de estoque/garrafa (ex: '0.133', '1.069', '1.25').
+  if (/^-?[1-9]\d{0,2}(\.\d{3}){2,}$/.test(str) || /^-?[1-9]\d{0,2}\.000$/.test(str)) {
+    const clean = str.replace(/\./g, '');
+    const num = parseFloat(clean);
+    return isNaN(num) ? 0 : num;
+  }
+
   const num = parseFloat(str);
   return isNaN(num) ? 0 : num;
 }

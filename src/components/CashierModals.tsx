@@ -12,6 +12,7 @@ interface CashierModalsProps {
 export function printCashierReceipt(session: any, establishmentName?: string) {
   if (!session) return;
 
+  const fmt = (v: number) => `R$ ${Number(v || 0).toFixed(2).replace('.', ',')}`;
   const dateClose = new Date(session.closed_at).toLocaleString('pt-BR');
   const dateOpen = session.opened_at ? new Date(session.opened_at).toLocaleString('pt-BR') : '-';
   const initial = Number(session.initial_balance) || 0;
@@ -22,8 +23,15 @@ export function printCashierReceipt(session: any, establishmentName?: string) {
   const countedCash = Number(session.counted_closing_cash ?? expectedCash) || 0;
   const openDiff = Number(session.opening_difference) || 0;
   const closeDiff = Number(session.closing_difference) || 0;
-  const withdrawal = Number(session.closing_withdrawal ?? session.amortization) || 0;
   const finalCashInDrawer = Number(session.final_balance) || 0;
+
+  // Evita descontar sangrias duas vezes quando closing_withdrawal não está preenchido (sessões legadas)
+  const withdrawal =
+    session.closing_withdrawal !== undefined && session.closing_withdrawal !== null
+      ? Number(session.closing_withdrawal) || 0
+      : session.counted_closing_cash !== undefined && session.counted_closing_cash !== null && session.final_balance !== undefined && session.final_balance !== null
+        ? Math.max(0, parseFloat((countedCash - finalCashInDrawer).toFixed(2)))
+        : Math.max(0, parseFloat(((Number(session.amortization) || 0) - sangrias).toFixed(2)));
 
   const pixSales = Number(session.total_pix_sales) || 0;
   const debitSales = Number(session.total_debit_sales) || 0;
@@ -31,6 +39,31 @@ export function printCashierReceipt(session: any, establishmentName?: string) {
   const totalEletronic = pixSales + debitSales + creditSales;
   const totalRevenue = Number(session.total_revenue) || (cashSales + totalEletronic);
   const cashByEmp: Array<{ name: string; amount: number }> = Array.isArray(session.cash_by_employee) ? session.cash_by_employee : [];
+  const movements: Array<{ id?: string; type: string; amount: number; reason?: string; employee_name?: string; created_at?: string }> =
+    Array.isArray(session.movements) ? session.movements : [];
+
+  const movementsHtml = movements.length > 0
+    ? `
+      <hr style="border-top: 1px dashed #000; margin: 10px 0 6px 0;">
+      <div style="font-weight: bold; font-size: 11px; margin-bottom: 4px;">DETALHE SANGRIAS / REFORÇOS (${movements.length}):</div>
+      ${movements.map(m => {
+        const hora = m.created_at ? new Date(m.created_at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '';
+        const sinal = m.type === 'sangria' ? '-' : '+';
+        const tipo = m.type === 'sangria' ? 'Sangria' : 'Reforço';
+        const motivo = m.reason ? ` (${m.reason})` : '';
+        const resp = m.employee_name ? ` • ${m.employee_name}` : '';
+        return `
+          <div style="font-size: 10.5px; margin-bottom: 3px;">
+            <div style="display:flex; justify-content:space-between;">
+              <span>${hora ? `${hora} ` : ''}${tipo}${motivo}</span>
+              <span style="white-space:nowrap; font-weight:bold;">${sinal} ${fmt(Number(m.amount || 0))}</span>
+            </div>
+            ${resp ? `<div style="font-size: 9.5px; color: #333;">Resp.:${resp.replace(' • ', ' ')}</div>` : ''}
+          </div>
+        `;
+      }).join('')}
+    `
+    : '';
 
   const content = `
     <div style="font-family: monospace; width: 300px; padding: 15px; font-size: 12px; color: #000; line-height: 1.4;">
@@ -45,49 +78,51 @@ export function printCashierReceipt(session: any, establishmentName?: string) {
       ${Math.abs(openDiff) >= 0.01 ? `
         <div style="border: 1px solid #000; padding: 6px; margin-bottom: 8px; font-size: 11px;">
           <b>⚠️ DIVERGÊNCIA NA ABERTURA:</b><br/>
-          ${openDiff < 0 ? `FALTA DE -R$ ${Math.abs(openDiff).toFixed(2)}` : `SOBRA DE +R$ ${openDiff.toFixed(2)}`}<br/>
+          ${openDiff < 0 ? `FALTA DE -${fmt(Math.abs(openDiff))}` : `SOBRA DE +${fmt(openDiff)}`}<br/>
           ${session.opening_divergence_note ? `Motivo: ${session.opening_divergence_note}` : ''}
         </div>
       ` : ''}
       
       <hr style="border-top: 1px dashed #000; margin: 8px 0;">
       <div style="font-weight: bold; text-transform: uppercase; margin-bottom: 6px;">1. MOVIMENTO DE GAVETA (DINHEIRO)</div>
-      <div style="display: flex; justify-content: space-between;"><span>(+) Abertura (Fundo):</span><span>R$ ${initial.toFixed(2)}</span></div>
-      ${supplies > 0 ? `<div style="display: flex; justify-content: space-between;"><span>(+) Reforços de Troco:</span><span>R$ ${supplies.toFixed(2)}</span></div>` : ''}
-      <div style="display: flex; justify-content: space-between;"><span>(+) Vendas em Dinheiro:</span><span>R$ ${cashSales.toFixed(2)}</span></div>
-      ${sangrias > 0 ? `<div style="display: flex; justify-content: space-between;"><span>(-) Sangrias no Turno:</span><span>- R$ ${sangrias.toFixed(2)}</span></div>` : ''}
+      <div style="display: flex; justify-content: space-between;"><span>(+) Abertura (Fundo):</span><span>${fmt(initial)}</span></div>
+      ${supplies > 0 ? `<div style="display: flex; justify-content: space-between;"><span>(+) Reforços de Troco:</span><span>${fmt(supplies)}</span></div>` : ''}
+      <div style="display: flex; justify-content: space-between;"><span>(+) Vendas em Dinheiro:</span><span>${fmt(cashSales)}</span></div>
+      ${sangrias > 0 ? `<div style="display: flex; justify-content: space-between;"><span>(-) Sangrias no Turno:</span><span>- ${fmt(sangrias)}</span></div>` : ''}
       <div style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dotted #666; padding-top: 3px; margin-top: 3px;">
-        <span>(=) Esperado na Gaveta:</span><span>R$ ${expectedCash.toFixed(2)}</span>
+        <span>(=) Esperado na Gaveta:</span><span>${fmt(expectedCash)}</span>
       </div>
-      <div style="display: flex; justify-content: space-between; font-weight: bold;"><span>Contado Real (Físico):</span><span>R$ ${countedCash.toFixed(2)}</span></div>
+      <div style="display: flex; justify-content: space-between; font-weight: bold;"><span>Contado Real (Físico):</span><span>${fmt(countedCash)}</span></div>
       <div style="display: flex; justify-content: space-between; font-weight: bold;">
         <span>Diferença (Quebra):</span>
-        <span>${Math.abs(closeDiff) < 0.01 ? 'BATIDO (R$ 0.00)' : (closeDiff < 0 ? `FALTA -R$ ${Math.abs(closeDiff).toFixed(2)}` : `SOBRA +R$ ${closeDiff.toFixed(2)}`)}</span>
+        <span>${Math.abs(closeDiff) < 0.01 ? 'BATIDO (R$ 0,00)' : (closeDiff < 0 ? `FALTA -${fmt(Math.abs(closeDiff))}` : `SOBRA +${fmt(closeDiff)}`)}</span>
       </div>
       ${session.closing_divergence_note ? `<div style="font-size: 10px; margin-top: 2px;">Obs: ${session.closing_divergence_note}</div>` : ''}
-      <div style="display: flex; justify-content: space-between; margin-top: 4px;"><span>(-) Retirada no Fechamento:</span><span>- R$ ${withdrawal.toFixed(2)}</span></div>
+      <div style="display: flex; justify-content: space-between; margin-top: 4px;"><span>(-) Retirada no Fechamento:</span><span>- ${fmt(withdrawal)}</span></div>
       <div style="display: flex; justify-content: space-between; font-size: 14px; font-weight: bold; border-top: 1px dashed #000; padding-top: 4px; margin-top: 4px;">
-        <span>FICA NA GAVETA (PRÓX. DIA):</span><span>R$ ${finalCashInDrawer.toFixed(2)}</span>
+        <span>FICA NA GAVETA (PRÓX. DIA):</span><span>${fmt(finalCashInDrawer)}</span>
       </div>
+
+      ${movementsHtml}
 
       ${cashByEmp.length > 0 ? `
         <hr style="border-top: 1px dashed #000; margin: 10px 0 6px 0;">
         <div style="font-weight: bold; font-size: 11px; margin-bottom: 4px;">DINHEIRO POR OPERADOR:</div>
-        ${cashByEmp.map(e => `<div style="display:flex; justify-content:space-between; font-size:11px;"><span>${e.name}:</span><span>R$ ${e.amount.toFixed(2)}</span></div>`).join('')}
+        ${cashByEmp.map(e => `<div style="display:flex; justify-content:space-between; font-size:11px;"><span>${e.name}:</span><span>${fmt(e.amount)}</span></div>`).join('')}
       ` : ''}
 
       <hr style="border-top: 1px dashed #000; margin: 12px 0 8px 0;">
       <div style="font-weight: bold; text-transform: uppercase; margin-bottom: 6px;">2. PAGAMENTOS ELETRÔNICOS</div>
-      <div style="display: flex; justify-content: space-between;"><span>Vendas via PIX:</span><span>R$ ${pixSales.toFixed(2)}</span></div>
-      <div style="display: flex; justify-content: space-between;"><span>Vendas Cartão Débito:</span><span>R$ ${debitSales.toFixed(2)}</span></div>
-      <div style="display: flex; justify-content: space-between;"><span>Vendas Cartão Crédito:</span><span>R$ ${creditSales.toFixed(2)}</span></div>
+      <div style="display: flex; justify-content: space-between;"><span>Vendas via PIX:</span><span>${fmt(pixSales)}</span></div>
+      <div style="display: flex; justify-content: space-between;"><span>Vendas Cartão Débito:</span><span>${fmt(debitSales)}</span></div>
+      <div style="display: flex; justify-content: space-between;"><span>Vendas Cartão Crédito:</span><span>${fmt(creditSales)}</span></div>
       <div style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dotted #666; padding-top: 3px; margin-top: 3px;">
-        <span>Subtotal Eletrônico:</span><span>R$ ${totalEletronic.toFixed(2)}</span>
+        <span>Subtotal Eletrônico:</span><span>${fmt(totalEletronic)}</span>
       </div>
 
       <hr style="border-top: 1px dashed #000; margin: 12px 0 8px 0;">
       <div style="display: flex; justify-content: space-between; font-size: 14px; font-weight: 900;">
-        <span>TOTAL FATURADO NO DIA:</span><span>R$ ${totalRevenue.toFixed(2)}</span>
+        <span>TOTAL FATURADO NO DIA:</span><span>${fmt(totalRevenue)}</span>
       </div>
 
       <br><br>
@@ -106,6 +141,8 @@ export function printCashierReceipt(session: any, establishmentName?: string) {
       </html>
     `);
     printWindow.document.close();
+  } else {
+    alert('Não foi possível abrir a janela de impressão. Libere pop-ups para este site no navegador e tente novamente.');
   }
 }
 
