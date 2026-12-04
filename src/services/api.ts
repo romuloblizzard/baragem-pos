@@ -589,8 +589,34 @@ export const api = {
 
     if (txsError) throw txsError;
 
+    // Carregar registros de trocas e descontos por item em lote (uma única consulta em settings)
+    const metaKeys = [
+      ...orderIds.map(id => `order_swaps_${id}`),
+      ...orderIds.map(id => `order_discounts_${id}`)
+    ];
+    const swapsByOrder: Record<number, any[]> = {};
+    const discountsByOrder: Record<number, any[]> = {};
+    if (metaKeys.length > 0) {
+      const { data: metaRows } = await supabase
+        .from('settings')
+        .select('key, value')
+        .in('key', metaKeys);
+      (metaRows || []).forEach((row: any) => {
+        const k = String(row.key);
+        if (k.startsWith('order_swaps_')) {
+          const oid = Number(k.replace('order_swaps_', ''));
+          try { swapsByOrder[oid] = JSON.parse(row.value || '[]'); } catch { swapsByOrder[oid] = []; }
+        } else if (k.startsWith('order_discounts_')) {
+          const oid = Number(k.replace('order_discounts_', ''));
+          try { discountsByOrder[oid] = JSON.parse(row.value || '[]'); } catch { discountsByOrder[oid] = []; }
+        }
+      });
+    }
+
     return orders.map((order: any) => ({
       ...order,
+      swaps: swapsByOrder[order.id] || [],
+      item_discounts: discountsByOrder[order.id] || [],
       transactions: (txs || []).filter(t => t.order_id === order.id),
       items: items.filter(i => i.order_id === order.id).map((i: any) => ({ 
         ...i, 
@@ -637,11 +663,17 @@ export const api = {
       .eq('order_id', order.id);
     if (txsError) throw txsError;
 
-    // Resolve fixed info to ensure latest names/discounts are present
-    const owner = await api.findFixedOwner(pulseira);
+    // Resolve fixed info, swaps and item discounts history
+    const [owner, swaps, itemDiscounts] = await Promise.all([
+      api.findFixedOwner(pulseira),
+      api.getOrderSwaps(order.id),
+      api.getOrderItemDiscounts(order.id)
+    ]);
 
     return {
       ...order,
+      swaps: swaps || [],
+      item_discounts: itemDiscounts || [],
       transactions: transactions || [],
       customer_name: owner?.name || order.customer_name,
       discount_percentage: owner?.discount_percentage ?? order.discount_percentage,
@@ -839,18 +871,278 @@ export const api = {
     if (error) throw error;
     return { success: true };
   },
-  swapOrderItem: async (orderId: number, itemId: number, newProductId: number) => {
-    const { data: product, error: prodError } = await supabase.from('products').select('*').eq('id', newProductId).single();
-    if (prodError || !product) throw new Error('Product not found for swap');
+  getOrderSwaps: async (orderId: number) => {
+    try {
+      const { data } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', `order_swaps_${orderId}`)
+        .maybeSingle();
+      if (!data?.value) return [];
+      const parsed = JSON.parse(data.value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
 
-    const { error: updateError } = await supabase.from('order_items').update({
-       product_id: newProductId,
-       price_at_time: product.price,
-       cost_at_time: product.cost_price || 0
-    }).eq('id', itemId).eq('order_id', orderId);
-    
-    if (updateError) throw updateError;
-    return { success: true };
+  getSwapAuditLog: async () => {
+    try {
+      const { data } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', 'swap_audit_log')
+        .maybeSingle();
+      if (!data?.value) return [];
+      const parsed = JSON.parse(data.value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  getOrderItemDiscounts: async (orderId: number) => {
+    try {
+      const { data } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', `order_discounts_${orderId}`)
+        .maybeSingle();
+      if (!data?.value) return [];
+      const parsed = JSON.parse(data.value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  getDiscountAuditLog: async () => {
+    try {
+      const { data } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', 'discount_audit_log')
+        .maybeSingle();
+      if (!data?.value) return [];
+      const parsed = JSON.parse(data.value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  applyItemDiscount: async (
+    orderId: number,
+    itemId: number,
+    newTotalPrice: number,
+    authorizedByManagerName: string,
+    reason?: string
+  ) => {
+    const [{ data: item, error: itemErr }, { data: orderInfo }] = await Promise.all([
+      supabase
+        .from('order_items')
+        .select('id, order_id, quantity, price_at_time, cost_at_time, attendant_name, products(name)')
+        .eq('id', itemId)
+        .eq('order_id', orderId)
+        .single(),
+      supabase
+        .from('orders')
+        .select('pulseira, customer_name')
+        .eq('id', orderId)
+        .maybeSingle()
+    ]);
+    if (itemErr || !item) throw new Error('Item não encontrado para aplicar desconto.');
+
+    const qty = Number(item.quantity || 1);
+    const currentUnitPrice = Number(item.price_at_time || 0);
+    const currentTotal = parseFloat((currentUnitPrice * qty).toFixed(2));
+    const targetTotal = parseFloat(Number(newTotalPrice || 0).toFixed(2));
+
+    if (targetTotal < 0) throw new Error('O novo valor não pode ser negativo.');
+    if (targetTotal >= currentTotal) throw new Error('O novo valor deve ser menor que o valor atual do item.');
+
+    const newUnitPrice = parseFloat((targetTotal / qty).toFixed(2));
+
+    // Atualiza apenas price_at_time — NÃO dispara trigger de estoque!
+    const { error: updErr } = await supabase
+      .from('order_items')
+      .update({ price_at_time: newUnitPrice })
+      .eq('id', itemId)
+      .eq('order_id', orderId);
+    if (updErr) throw updErr;
+
+    // Preserva o preço cheio original caso o mesmo item receba um 2º ajuste de desconto
+    const existingOrderDiscounts = await api.getOrderItemDiscounts(orderId);
+    const prevRecord = existingOrderDiscounts.find((d: any) => d.item_id === itemId);
+    const originalUnitPrice = prevRecord ? Number(prevRecord.original_unit_price) : currentUnitPrice;
+    const originalTotal = parseFloat((originalUnitPrice * qty).toFixed(2));
+    const totalDiscountAmount = parseFloat((originalTotal - targetTotal).toFixed(2));
+
+    const requestedBy = (localStorage.getItem('pos_employee_name') || 'Atendente').trim().split(' ')[0];
+    const prodName = (item as any)?.products?.name || 'Produto';
+
+    const record = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      order_id: orderId,
+      pulseira: orderInfo?.pulseira || '',
+      customer_name: orderInfo?.customer_name || '',
+      item_id: itemId,
+      product_name: prodName,
+      quantity: qty,
+      original_unit_price: originalUnitPrice,
+      original_total: originalTotal,
+      new_unit_price: newUnitPrice,
+      new_total: targetTotal,
+      discount_amount: totalDiscountAmount,
+      authorized_by: (authorizedByManagerName || 'Gerente').trim().split(' ')[0],
+      requested_by: requestedBy,
+      reason: reason?.trim() || 'Desconto autorizado pelo gerente',
+      created_at: new Date().toISOString()
+    };
+
+    try {
+      const updatedOrderDiscounts = [
+        ...existingOrderDiscounts.filter((d: any) => d.item_id !== itemId),
+        record
+      ];
+      await supabase
+        .from('settings')
+        .upsert({ key: `order_discounts_${orderId}`, value: JSON.stringify(updatedOrderDiscounts) }, { onConflict: 'key' });
+
+      const existingAudit = await api.getDiscountAuditLog();
+      const updatedAudit = [record, ...existingAudit].slice(0, 300);
+      await supabase
+        .from('settings')
+        .upsert({ key: 'discount_audit_log', value: JSON.stringify(updatedAudit) }, { onConflict: 'key' });
+    } catch (logErr) {
+      console.error('Aviso ao salvar auditoria de desconto:', logErr);
+    }
+
+    return { success: true, record };
+  },
+
+  swapOrderItem: async (orderId: number, itemId: number, newProductId: number, authorizedByManagerName?: string | null) => {
+    // 1. Buscar item antigo e dados da comanda para preservar quantidade, preço antigo e quem atendeu
+    const [{ data: oldItem, error: oldErr }, { data: orderInfo }] = await Promise.all([
+      supabase
+        .from('order_items')
+        .select('id, order_id, product_id, quantity, price_at_time, attendant_name, products(name)')
+        .eq('id', itemId)
+        .eq('order_id', orderId)
+        .single(),
+      supabase
+        .from('orders')
+        .select('pulseira, customer_name')
+        .eq('id', orderId)
+        .maybeSingle()
+    ]);
+    if (oldErr || !oldItem) throw new Error('Item original não encontrado para troca.');
+
+    // 2. Buscar produto novo e validar que não é produto pai variável
+    const { data: product, error: prodError } = await supabase
+      .from('products')
+      .select('*')
+      .eq('id', newProductId)
+      .single();
+    if (prodError || !product) throw new Error('Novo produto não encontrado para troca.');
+    if (product.type === 'variable') {
+      throw new Error('Selecione a variação final (sub-produto) para realizar a troca.');
+    }
+
+    const oldProdName = (oldItem as any)?.products?.name || 'Item anterior';
+    const qty = Number(oldItem.quantity || 1);
+    const oldUnitPrice = Number((oldItem as any).price_at_time || 0);
+    const oldTotal = parseFloat((oldUnitPrice * qty).toFixed(2));
+    const newUnitPrice = Number(product.price || 0);
+    const newTotal = parseFloat((newUnitPrice * qty).toFixed(2));
+    const diff = parseFloat((newTotal - oldTotal).toFixed(2));
+
+    const originalAttendant = String((oldItem as any).attendant_name || 'Atendente').trim().split(' ')[0];
+    const swappedBy = (localStorage.getItem('pos_employee_name') || 'Atendente').trim().split(' ')[0];
+
+    // 3. Inserir o novo item normalmente como novo pedido (dispara trigger AFTER INSERT para baixar estoque do produto novo)
+    const { data: insertedItem, error: insertError } = await supabase
+      .from('order_items')
+      .insert({
+        order_id: orderId,
+        product_id: newProductId,
+        quantity: qty,
+        price_at_time: newUnitPrice,
+        cost_at_time: product.cost_price || 0,
+        attendant_name: swappedBy
+      })
+      .select()
+      .single();
+
+    if (insertError || !insertedItem) {
+      throw insertError || new Error('Erro ao lançar o novo produto na troca.');
+    }
+
+    // 4. Remover modificadores antigos e o item antigo (dispara trigger AFTER DELETE para devolver estoque antigo)
+    try {
+      const { error: modError } = await supabase
+        .from('order_item_modifiers')
+        .delete()
+        .eq('order_item_id', itemId);
+      if (modError) console.error('Aviso ao limpar modificadores antigos na troca:', modError);
+
+      const { error: delError } = await supabase
+        .from('order_items')
+        .delete()
+        .eq('id', itemId)
+        .eq('order_id', orderId);
+
+      if (delError) throw delError;
+    } catch (cleanupErr) {
+      // Rollback do novo item para evitar duplicidade se o delete falhar
+      await supabase.from('order_items').delete().eq('id', insertedItem.id);
+      throw cleanupErr;
+    }
+
+    // 5. Gravar histórico estruturado da troca (para exibir linha riscada na comanda, no extrato impresso e na auditoria)
+    const swapRecord = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      order_id: orderId,
+      pulseira: orderInfo?.pulseira || '',
+      customer_name: orderInfo?.customer_name || '',
+      new_item_id: insertedItem.id,
+      old_product_name: oldProdName,
+      old_quantity: qty,
+      old_unit_price: oldUnitPrice,
+      old_total: oldTotal,
+      new_product_name: product.name,
+      new_unit_price: newUnitPrice,
+      new_total: newTotal,
+      diff,
+      original_attendant: originalAttendant,
+      swapped_by: swappedBy,
+      authorized_by: authorizedByManagerName || null,
+      created_at: new Date().toISOString()
+    };
+
+    try {
+      const existingOrderSwaps = await api.getOrderSwaps(orderId);
+      const updatedOrderSwaps = [...existingOrderSwaps, swapRecord];
+      await supabase
+        .from('settings')
+        .upsert({ key: `order_swaps_${orderId}`, value: JSON.stringify(updatedOrderSwaps) }, { onConflict: 'key' });
+
+      const existingAuditLog = await api.getSwapAuditLog();
+      const updatedAuditLog = [swapRecord, ...existingAuditLog].slice(0, 300);
+      await supabase
+        .from('settings')
+        .upsert({ key: 'swap_audit_log', value: JSON.stringify(updatedAuditLog) }, { onConflict: 'key' });
+    } catch (logErr) {
+      console.error('Aviso ao gravar histórico da troca:', logErr);
+    }
+
+    return {
+      success: true,
+      oldProductName: oldProdName,
+      newProductName: product.name,
+      newItemId: insertedItem.id,
+      swapRecord
+    };
   },
   insertTransaction: async (tx: { order_id: number; amount: number; method: string; employee_id?: string | null; amount_tendered?: number; change_amount?: number }) => {
     const payload: any = {
@@ -1074,10 +1366,33 @@ export const api = {
       ...(fixedCustsRes.data || []).map((c: any) => c.fixed_pulseira),
     ]);
 
+    // Enriquecer cashier_sessions com metadados de auditoria (faltas/sobras/sangrias) salvos em settings
+    const rawSessions = cashierRes.data || [];
+    const sessionKeys = rawSessions.map((s: any) => `cashier_meta_${s.id}`);
+    let metaMap: Record<string, any> = {};
+    if (sessionKeys.length > 0) {
+      const { data: metaRows } = await supabase
+        .from('settings')
+        .select('key, value')
+        .in('key', sessionKeys);
+      (metaRows || []).forEach((row: any) => {
+        try {
+          metaMap[row.key] = JSON.parse(row.value || '{}');
+        } catch {
+          metaMap[row.key] = {};
+        }
+      });
+    }
+
+    const enrichedSessions = rawSessions.map((s: any) => {
+      const meta = metaMap[`cashier_meta_${s.id}`] || {};
+      return { ...meta, ...s, audit_meta: meta };
+    });
+
     return {
       orders: ordersRes.data || [],
       transactions: transactionsRes.data || [],
-      cashier_sessions: cashierRes.data || [],
+      cashier_sessions: enrichedSessions,
       fixedPulseiras: [...fixedPulseiras]
     };
   },
@@ -1134,6 +1449,30 @@ export const api = {
     return { success: true };
   },
 
+  // Cashier Helpers (persistência resiliente compartilhada entre todos os PCs e celulares)
+  _getCashierMeta: async (sessionId: number) => {
+    try {
+      const { data } = await supabase
+        .from('settings')
+        .select('value')
+        .eq('key', `cashier_meta_${sessionId}`)
+        .maybeSingle();
+      if (!data?.value) return {};
+      return JSON.parse(data.value);
+    } catch {
+      return {};
+    }
+  },
+  _saveCashierMeta: async (sessionId: number, patch: Record<string, any>) => {
+    const current = await api._getCashierMeta(sessionId);
+    const merged = { ...current, ...patch };
+    const { error } = await supabase
+      .from('settings')
+      .upsert({ key: `cashier_meta_${sessionId}`, value: JSON.stringify(merged) }, { onConflict: 'key' });
+    if (error) console.error('Erro ao salvar metadados do caixa:', error);
+    return merged;
+  },
+
   // Cashier
   getCashierStatus: async () => {
     const { data: currentSession } = await supabase
@@ -1145,32 +1484,62 @@ export const api = {
       .maybeSingle();
 
     if (currentSession) {
-      const { data: txData } = await supabase
-        .from('transactions')
-        .select('amount, method')
-        .gte('created_at', currentSession.opened_at);
+      const [txRes, empRes, openOrdersRes, meta] = await Promise.all([
+        supabase
+          .from('transactions')
+          .select('amount, method, employee_id, created_at')
+          .gte('created_at', currentSession.opened_at),
+        supabase.from('employees').select('id, name'),
+        supabase.from('orders').select('id', { count: 'exact', head: true }).eq('status', 'open'),
+        api._getCashierMeta(currentSession.id)
+      ]);
 
-      const txs = txData || [];
+      const txs = txRes.data || [];
+      const empMap: Record<string, string> = {};
+      (empRes.data || []).forEach((e: any) => { empMap[String(e.id)] = e.name; });
+
       const totalCashSales = txs.filter(t => t.method === 'cash').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
       const totalPixSales = txs.filter(t => t.method === 'pix').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
       const totalDebitSales = txs.filter(t => t.method === 'debit').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
       const totalCreditSales = txs.filter(t => t.method === 'credit' || t.method === 'card').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
       const totalRevenue = totalCashSales + totalPixSales + totalDebitSales + totalCreditSales;
+
+      // Quebra informativa de quem recebeu dinheiro físico (para rastrear múltiplos aparelhos/celulares)
+      const cashByEmpRecord: Record<string, number> = {};
+      txs.filter(t => t.method === 'cash').forEach((tx: any) => {
+        const name = tx.employee_id ? (empMap[String(tx.employee_id)] || 'Operador') : 'Caixa Balcão';
+        cashByEmpRecord[name] = (cashByEmpRecord[name] || 0) + Number(tx.amount || 0);
+      });
+      const cashByEmployee = Object.entries(cashByEmpRecord)
+        .map(([name, amount]) => ({ name, amount: parseFloat(amount.toFixed(2)) }))
+        .sort((a, b) => b.amount - a.amount);
+
+      const movements: Array<{ id: string; type: 'sangria' | 'suprimento'; amount: number; reason: string; employee_name: string; created_at: string }> = Array.isArray(meta.movements) ? meta.movements : [];
+      const totalSupplies = movements.filter(m => m.type === 'suprimento').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+      const totalSangrias = movements.filter(m => m.type === 'sangria').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+
       const initialBalance = Number(currentSession.initial_balance || 0);
-      const currentCashInDrawer = initialBalance + totalCashSales;
+      const expectedCashInDrawer = parseFloat((initialBalance + totalSupplies + totalCashSales - totalSangrias).toFixed(2));
 
       return {
         status: 'open',
         session: {
+          ...meta,
           ...currentSession,
           initial_balance: initialBalance,
-          total_cash_sales: totalCashSales,
-          total_pix_sales: totalPixSales,
-          total_debit_sales: totalDebitSales,
-          total_credit_sales: totalCreditSales,
-          total_revenue: totalRevenue,
-          current_cash_sales: totalCashSales,
-          current_balance: currentCashInDrawer
+          movements,
+          total_supplies: parseFloat(totalSupplies.toFixed(2)),
+          total_sangrias: parseFloat(totalSangrias.toFixed(2)),
+          total_cash_sales: parseFloat(totalCashSales.toFixed(2)),
+          total_pix_sales: parseFloat(totalPixSales.toFixed(2)),
+          total_debit_sales: parseFloat(totalDebitSales.toFixed(2)),
+          total_credit_sales: parseFloat(totalCreditSales.toFixed(2)),
+          total_revenue: parseFloat(totalRevenue.toFixed(2)),
+          current_cash_sales: parseFloat(totalCashSales.toFixed(2)),
+          expected_cash_in_drawer: expectedCashInDrawer,
+          current_balance: expectedCashInDrawer,
+          cash_by_employee: cashByEmployee,
+          open_orders_count: openOrdersRes.count || 0
         }
       };
     } else {
@@ -1183,22 +1552,26 @@ export const api = {
         .maybeSingle();
 
       if (lastSession) {
-        const { data: txData } = await supabase
-          .from('transactions')
-          .select('amount, method')
-          .gte('created_at', lastSession.opened_at)
-          .lte('created_at', lastSession.closed_at || new Date().toISOString());
+        const [txRes, meta] = await Promise.all([
+          supabase
+            .from('transactions')
+            .select('amount, method')
+            .gte('created_at', lastSession.opened_at)
+            .lte('created_at', lastSession.closed_at || new Date().toISOString()),
+          api._getCashierMeta(lastSession.id)
+        ]);
 
-        const txs = txData || [];
+        const txs = txRes.data || [];
         const totalCashSales = Number(lastSession.total_cash_sales) || txs.filter(t => t.method === 'cash').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
-        const totalPixSales = Number(lastSession.total_pix_sales) || txs.filter(t => t.method === 'pix').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
-        const totalDebitSales = Number(lastSession.total_debit_sales) || txs.filter(t => t.method === 'debit').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
-        const totalCreditSales = Number(lastSession.total_credit_sales) || txs.filter(t => t.method === 'credit' || t.method === 'card').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
-        const totalRevenue = Number(lastSession.total_revenue) || (totalCashSales + totalPixSales + totalDebitSales + totalCreditSales);
+        const totalPixSales = Number(lastSession.total_pix_sales ?? meta.total_pix_sales) || txs.filter(t => t.method === 'pix').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+        const totalDebitSales = Number(lastSession.total_debit_sales ?? meta.total_debit_sales) || txs.filter(t => t.method === 'debit').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+        const totalCreditSales = Number(lastSession.total_credit_sales ?? meta.total_credit_sales) || txs.filter(t => t.method === 'credit' || t.method === 'card').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
+        const totalRevenue = Number(lastSession.total_revenue ?? meta.total_revenue) || (totalCashSales + totalPixSales + totalDebitSales + totalCreditSales);
 
         return {
           status: 'closed',
           last_session: {
+            ...meta,
             ...lastSession,
             total_cash_sales: totalCashSales,
             total_pix_sales: totalPixSales,
@@ -1212,15 +1585,101 @@ export const api = {
       return { status: 'closed', last_session: null };
     }
   },
-  openCashier: async (initialBalance: number) => {
-    const { data: openSession } = await supabase.from('cashier_sessions').select('*').eq('status', 'open').maybeSingle();
-    if (openSession) throw new Error("Cashier is already open");
 
-    const { data, error } = await supabase.from('cashier_sessions').insert({ initial_balance: initialBalance }).select().single();
+  openCashier: async (initialBalance: number, divergenceNote?: string) => {
+    const { data: openSession } = await supabase.from('cashier_sessions').select('*').eq('status', 'open').maybeSingle();
+    if (openSession) throw new Error("O caixa já está aberto!");
+
+    // Buscar saldo deixado na gaveta no último fechamento para validação
+    const { data: lastSession } = await supabase
+      .from('cashier_sessions')
+      .select('id, final_balance, closed_at')
+      .eq('status', 'closed')
+      .order('closed_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    const expectedOpening = lastSession ? Number(lastSession.final_balance || 0) : null;
+    const countedOpening = parseFloat(Number(initialBalance || 0).toFixed(2));
+    const openingDiff = expectedOpening !== null ? parseFloat((countedOpening - expectedOpening).toFixed(2)) : 0;
+    const openedBy = localStorage.getItem('pos_employee_name') || 'Responsável';
+
+    // Inserir sessão (compatível com schema atual)
+    const { data, error } = await supabase
+      .from('cashier_sessions')
+      .insert({ initial_balance: countedOpening })
+      .select()
+      .single();
     if (error) throw error;
-    return { success: true, id: data.id };
+
+    // Persistir auditoria de abertura (e tentar colunas nativas se existirem)
+    const openingMeta = {
+      expected_opening_balance: expectedOpening,
+      opening_difference: openingDiff,
+      opening_divergence_note: divergenceNote?.trim() || null,
+      opened_by: openedBy,
+      movements: []
+    };
+    await api._saveCashierMeta(data.id, openingMeta);
+
+    try {
+      await supabase.from('cashier_sessions').update({
+        expected_opening_balance: expectedOpening,
+        opening_difference: openingDiff,
+        opening_divergence_note: divergenceNote?.trim() || null,
+        opened_by: openedBy
+      }).eq('id', data.id);
+    } catch {
+      // colunas opcionais — já salvo em settings
+    }
+
+    return { success: true, id: data.id, opening_difference: openingDiff };
   },
-  closeCashier: async (amortization: number) => {
+
+  addCashierMovement: async (type: 'sangria' | 'suprimento', amount: number, reason: string) => {
+    const val = parseFloat(Number(amount || 0).toFixed(2));
+    if (val <= 0) throw new Error('Informe um valor maior que zero.');
+
+    const { data: currentSession } = await supabase
+      .from('cashier_sessions')
+      .select('id')
+      .eq('status', 'open')
+      .order('opened_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (!currentSession) throw new Error('Nenhum caixa aberto para registrar movimentação.');
+
+    const employeeName = localStorage.getItem('pos_employee_name') || 'Responsável';
+    const newEntry = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type,
+      amount: val,
+      reason: reason.trim() || (type === 'sangria' ? 'Retirada / Sangria' : 'Reforço de troco'),
+      employee_name: employeeName,
+      created_at: new Date().toISOString()
+    };
+
+    const meta = await api._getCashierMeta(currentSession.id);
+    const movements = Array.isArray(meta.movements) ? [newEntry, ...meta.movements] : [newEntry];
+    await api._saveCashierMeta(currentSession.id, { movements });
+
+    // Tenta salvar também na tabela nativa cashier_movements se ela existir
+    try {
+      await supabase.from('cashier_movements').insert({
+        session_id: currentSession.id,
+        type,
+        amount: val,
+        reason: newEntry.reason,
+        employee_name: employeeName
+      });
+    } catch {
+      // fallback já persistido em settings
+    }
+
+    return { success: true, movement: newEntry };
+  },
+
+  closeCashier: async (params: number | { countedCash: number; withdrawal: number; divergenceNote?: string }) => {
     const { data: currentSession } = await supabase
       .from('cashier_sessions')
       .select('*')
@@ -1229,42 +1688,107 @@ export const api = {
       .limit(1)
       .maybeSingle();
 
-    if (!currentSession) throw new Error("No open cashier session");
+    if (!currentSession) throw new Error("Nenhum caixa aberto no momento.");
 
     const closedAt = new Date().toISOString();
-    const { data: txData } = await supabase
-      .from('transactions')
-      .select('amount, method')
-      .gte('created_at', currentSession.opened_at)
-      .lte('created_at', closedAt);
+    const [txRes, empRes, meta] = await Promise.all([
+      supabase
+        .from('transactions')
+        .select('amount, method, employee_id')
+        .gte('created_at', currentSession.opened_at)
+        .lte('created_at', closedAt),
+      supabase.from('employees').select('id, name'),
+      api._getCashierMeta(currentSession.id)
+    ]);
 
-    const txs = txData || [];
+    const txs = txRes.data || [];
+    const empMap: Record<string, string> = {};
+    (empRes.data || []).forEach((e: any) => { empMap[String(e.id)] = e.name; });
+
     const totalCashSales = txs.filter(t => t.method === 'cash').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
     const totalPixSales = txs.filter(t => t.method === 'pix').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
     const totalDebitSales = txs.filter(t => t.method === 'debit').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
     const totalCreditSales = txs.filter(t => t.method === 'credit' || t.method === 'card').reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
     const totalRevenue = totalCashSales + totalPixSales + totalDebitSales + totalCreditSales;
 
+    const cashByEmpRecord: Record<string, number> = {};
+    txs.filter(t => t.method === 'cash').forEach((tx: any) => {
+      const name = tx.employee_id ? (empMap[String(tx.employee_id)] || 'Operador') : 'Caixa Balcão';
+      cashByEmpRecord[name] = (cashByEmpRecord[name] || 0) + Number(tx.amount || 0);
+    });
+    const cashByEmployee = Object.entries(cashByEmpRecord)
+      .map(([name, amount]) => ({ name, amount: parseFloat(amount.toFixed(2)) }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const movements: any[] = Array.isArray(meta.movements) ? meta.movements : [];
+    const totalSupplies = movements.filter(m => m.type === 'suprimento').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+    const totalSangrias = movements.filter(m => m.type === 'sangria').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+
     const initialBalance = Number(currentSession.initial_balance || 0);
-    const totalCashExpected = initialBalance + totalCashSales;
-    const finalBalance = totalCashExpected - (amortization || 0);
+    const expectedClosingCash = parseFloat((initialBalance + totalSupplies + totalCashSales - totalSangrias).toFixed(2));
+
+    // Suporte ao novo fluxo (com contagem física) e fallback para chamada numérica legada
+    let countedClosingCash: number;
+    let closingWithdrawal: number;
+    let closingDivergenceNote: string | null = null;
+
+    if (typeof params === 'number') {
+      countedClosingCash = expectedClosingCash;
+      closingWithdrawal = parseFloat(Number(params || 0).toFixed(2));
+    } else {
+      countedClosingCash = parseFloat(Number(params.countedCash || 0).toFixed(2));
+      closingWithdrawal = parseFloat(Number(params.withdrawal || 0).toFixed(2));
+      closingDivergenceNote = params.divergenceNote?.trim() || null;
+    }
+
+    const closingDifference = parseFloat((countedClosingCash - expectedClosingCash).toFixed(2));
+    const finalDrawerBalance = Math.max(0, parseFloat((countedClosingCash - closingWithdrawal).toFixed(2)));
+    const totalAmortization = parseFloat((totalSangrias + closingWithdrawal).toFixed(2));
+    const closedBy = localStorage.getItem('pos_employee_name') || 'Responsável';
 
     const updateBase: any = {
       closed_at: closedAt,
-      total_cash_sales: totalCashSales,
-      amortization: amortization || 0,
-      final_balance: finalBalance,
+      total_cash_sales: parseFloat(totalCashSales.toFixed(2)),
+      amortization: totalAmortization,
+      final_balance: finalDrawerBalance,
       status: 'closed'
     };
+
+    const fullAuditMeta = {
+      ...meta,
+      total_supplies: parseFloat(totalSupplies.toFixed(2)),
+      total_sangrias: parseFloat(totalSangrias.toFixed(2)),
+      expected_closing_cash: expectedClosingCash,
+      counted_closing_cash: countedClosingCash,
+      closing_difference: closingDifference,
+      closing_divergence_note: closingDivergenceNote,
+      closing_withdrawal: closingWithdrawal,
+      total_pix_sales: parseFloat(totalPixSales.toFixed(2)),
+      total_debit_sales: parseFloat(totalDebitSales.toFixed(2)),
+      total_credit_sales: parseFloat(totalCreditSales.toFixed(2)),
+      total_revenue: parseFloat(totalRevenue.toFixed(2)),
+      cash_by_employee: cashByEmployee,
+      closed_by: closedBy
+    };
+
+    await api._saveCashierMeta(currentSession.id, fullAuditMeta);
 
     let savedSession = null;
     try {
       const { data: closedSession, error } = await supabase.from('cashier_sessions').update({
         ...updateBase,
-        total_pix_sales: totalPixSales,
-        total_debit_sales: totalDebitSales,
-        total_credit_sales: totalCreditSales,
-        total_revenue: totalRevenue
+        total_pix_sales: parseFloat(totalPixSales.toFixed(2)),
+        total_debit_sales: parseFloat(totalDebitSales.toFixed(2)),
+        total_credit_sales: parseFloat(totalCreditSales.toFixed(2)),
+        total_revenue: parseFloat(totalRevenue.toFixed(2)),
+        expected_closing_cash: expectedClosingCash,
+        counted_closing_cash: countedClosingCash,
+        closing_difference: closingDifference,
+        closing_divergence_note: closingDivergenceNote,
+        closing_withdrawal: closingWithdrawal,
+        total_supplies: parseFloat(totalSupplies.toFixed(2)),
+        total_sangrias: parseFloat(totalSangrias.toFixed(2)),
+        closed_by: closedBy
       }).eq('id', currentSession.id).select().single();
 
       if (!error && closedSession) {
@@ -1283,15 +1807,12 @@ export const api = {
     return {
       success: true,
       session: {
+        ...fullAuditMeta,
         ...savedSession,
         initial_balance: initialBalance,
-        total_cash_sales: totalCashSales,
-        total_pix_sales: totalPixSales,
-        total_debit_sales: totalDebitSales,
-        total_credit_sales: totalCreditSales,
-        total_revenue: totalRevenue,
-        amortization: amortization || 0,
-        final_balance: finalBalance
+        total_cash_sales: parseFloat(totalCashSales.toFixed(2)),
+        amortization: totalAmortization,
+        final_balance: finalDrawerBalance
       }
     };
   },
@@ -1915,6 +2436,14 @@ export const api = {
     const { data, error } = await supabase.from('employees').select('id').eq('pin', pin).eq('role', 'admin').limit(1);
     if (error) throw error;
     return data && data.length > 0;
+  },
+  verifyAdminPinWithName: async (pin: string) => {
+    const { data, error } = await supabase.from('employees').select('id, name').eq('pin', pin).eq('role', 'admin').limit(1);
+    if (error) throw error;
+    if (data && data.length > 0) {
+      return { valid: true, name: String(data[0].name || 'Gerente').trim().split(' ')[0] };
+    }
+    return { valid: false, name: null };
   },
   reopenOrder: async (orderId: number) => {
     const { error } = await supabase.from('orders').update({ status: 'open', closed_at: null }).eq('id', orderId);

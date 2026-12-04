@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../services/supabase';
+import { api } from '../services/api';
 import { Link } from 'react-router-dom';
 import { ChevronLeft, Printer, CheckCircle, AlertTriangle, Info } from 'lucide-react';
 
@@ -41,13 +42,17 @@ export default function PrintQueue() {
 
         if (receiptData && receiptData.length > 0) {
           const order = receiptData[0];
+          const [swaps, itemDiscounts] = await Promise.all([
+            api.getOrderSwaps(order.id),
+            api.getOrderItemDiscounts(order.id)
+          ]);
           isPrintingRef.current = true;
           setIsPrinting(true);
           setStatus(`Imprimindo Comprovante: Pulseira ${order.pulseira}...`);
           addLog(`🧾 Novo comprovante: Pulseira ${order.pulseira}`, 'info');
 
           // Dispara impressão
-          await printItem({ type: 'receipt', data: order });
+          await printItem({ type: 'receipt', data: { ...order, swaps, item_discounts: itemDiscounts } });
 
           // Marca como impresso no banco
           const { error: updateError } = await supabase
@@ -78,13 +83,17 @@ export default function PrintQueue() {
 
         if (confData && confData.length > 0) {
           const order = confData[0];
+          const [swaps, itemDiscounts] = await Promise.all([
+            api.getOrderSwaps(order.id),
+            api.getOrderItemDiscounts(order.id)
+          ]);
           isPrintingRef.current = true;
           setIsPrinting(true);
           setStatus(`Imprimindo Conferência: Pulseira ${order.pulseira}...`);
           addLog(`📄 Conferência solicitada: Pulseira ${order.pulseira}`, 'info');
 
           // Dispara impressão da conferência
-          await printItem({ type: 'conference', data: order });
+          await printItem({ type: 'conference', data: { ...order, swaps, item_discounts: itemDiscounts } });
 
           // Reseta o campo no banco para não reimprimir
           const { error: confUpdateError } = await supabase
@@ -312,26 +321,80 @@ export default function PrintQueue() {
 
           <table style={{ width: '100%', fontSize: '12px', marginBottom: '8px' }}>
             <tbody>
-              {activeItemToPrint.data.items?.map((item: any) => (
-                <tr key={item.id}>
-                  <td style={{ padding: '2px 0' }}>{parseFloat(item.quantity)}x</td>
-                  <td style={{ padding: '2px 0' }}>
-                    {item.products?.name}
-                    {item.products?.parent && ` (${item.products.parent.name})`}
-                    {item.attendant_name ? ` (${item.attendant_name.trim().split(' ')[0]})` : ''}
-                    {item.modifiers && item.modifiers.length > 0 && (
-                      <div style={{ fontSize: '10px', marginTop: '2px' }}>
-                        {item.modifiers.map((m: any, mIdx: number) => (
-                          <div key={mIdx}>+ {m.product?.name}</div>
-                        ))}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ textAlign: 'right', padding: '2px 0' }}>
-                    R$ {(item.quantity * item.price_at_time).toFixed(2)}
-                  </td>
-                </tr>
-              ))}
+              {(() => {
+                const rItems = activeItemToPrint.data.items || [];
+                const rSwaps: any[] = Array.isArray(activeItemToPrint.data.swaps) ? activeItemToPrint.data.swaps : [];
+                const itemIdSet = new Set(rItems.map((i: any) => i.id));
+                const orphanSwaps = rSwaps.filter(s => !itemIdSet.has(s.new_item_id));
+                return (
+                  <>
+                    {orphanSwaps.map((sw: any) => (
+                      <tr key={`r-sw-orphan-${sw.id}`} style={{ fontSize: '11px' }}>
+                        <td style={{ padding: '2px 0', verticalAlign: 'top' }}>{parseFloat(sw.old_quantity)}x</td>
+                        <td style={{ padding: '2px 0' }}>
+                          {sw.old_product_name} (Troca Cancelado)
+                          <div style={{ fontSize: '9px' }}>
+                            Atend.: {sw.original_attendant} | Troca: {sw.swapped_by}{sw.authorized_by ? ` | Aut.: ${sw.authorized_by}` : ''}
+                          </div>
+                        </td>
+                        <td style={{ textAlign: 'right', padding: '2px 0', textDecoration: 'line-through', whiteSpace: 'nowrap' }}>
+                          R$ {Number(sw.old_total || 0).toFixed(2).replace('.', ',')}
+                        </td>
+                      </tr>
+                    ))}
+                    {rItems.map((item: any) => {
+                      const matched = rSwaps.filter(s => s.new_item_id === item.id);
+                      const disc = (activeItemToPrint.data.item_discounts || []).find((d: any) => d.item_id === item.id);
+                      return (
+                        <React.Fragment key={item.id}>
+                          {matched.map((sw: any) => (
+                            <tr key={`r-sw-${sw.id}`} style={{ fontSize: '11px' }}>
+                              <td style={{ padding: '2px 0', verticalAlign: 'top' }}>{parseFloat(sw.old_quantity)}x</td>
+                              <td style={{ padding: '2px 0' }}>
+                                {sw.old_product_name} (Troca Cancelado)
+                                <div style={{ fontSize: '9px' }}>
+                                  Atend.: {sw.original_attendant} | Troca: {sw.swapped_by}{sw.authorized_by ? ` | Aut.: ${sw.authorized_by}` : ''}
+                                </div>
+                              </td>
+                              <td style={{ textAlign: 'right', padding: '2px 0', textDecoration: 'line-through', whiteSpace: 'nowrap' }}>
+                                R$ {Number(sw.old_total || 0).toFixed(2).replace('.', ',')}
+                              </td>
+                            </tr>
+                          ))}
+                          <tr>
+                            <td style={{ padding: '2px 0', verticalAlign: 'top' }}>{parseFloat(item.quantity)}x</td>
+                            <td style={{ padding: '2px 0' }}>
+                              {item.products?.name}
+                              {item.products?.parent && ` (${item.products.parent.name})`}
+                              {item.attendant_name ? ` (${item.attendant_name.trim().split(' ')[0]})` : ''}
+                              {disc && (
+                                <div style={{ fontSize: '9px', marginTop: '1px' }}>
+                                  Desc. Gerente: -R$ {Number(disc.discount_amount || 0).toFixed(2).replace('.', ',')} | Aut.: {disc.authorized_by}
+                                </div>
+                              )}
+                              {item.modifiers && item.modifiers.length > 0 && (
+                                <div style={{ fontSize: '10px', marginTop: '2px' }}>
+                                  {item.modifiers.map((m: any, mIdx: number) => (
+                                    <div key={mIdx}>+ {m.product?.name}</div>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                            <td style={{ textAlign: 'right', padding: '2px 0', whiteSpace: 'nowrap' }}>
+                              {disc && (
+                                <div style={{ fontSize: '10px', textDecoration: 'line-through' }}>
+                                  R$ {Number(disc.original_total || 0).toFixed(2).replace('.', ',')}
+                                </div>
+                              )}
+                              <div>R$ {(item.quantity * item.price_at_time).toFixed(2).replace('.', ',')}</div>
+                            </td>
+                          </tr>
+                        </React.Fragment>
+                      );
+                    })}
+                  </>
+                );
+              })()}
             </tbody>
           </table>
 
@@ -371,26 +434,79 @@ export default function PrintQueue() {
 
             <table style={{ width: '100%', fontSize: '12px', marginBottom: '8px' }}>
               <tbody>
-                {items.map((item: any) => (
-                  <tr key={item.id}>
-                    <td style={{ padding: '2px 0' }}>{parseFloat(item.quantity)}x</td>
-                    <td style={{ padding: '2px 0' }}>
-                      {item.products?.name}
-                      {item.products?.parent && ` (${item.products.parent.name})`}
-                      {item.attendant_name ? ` (${item.attendant_name.trim().split(' ')[0]})` : ''}
-                      {item.modifiers && item.modifiers.length > 0 && (
-                        <div style={{ fontSize: '10px', marginTop: '2px' }}>
-                          {item.modifiers.map((m: any, mIdx: number) => (
-                            <div key={mIdx}>+ {m.product?.name}</div>
-                          ))}
-                        </div>
-                      )}
-                    </td>
-                    <td style={{ textAlign: 'right', padding: '2px 0' }}>
-                      R$ {(item.quantity * item.price_at_time).toFixed(2)}
-                    </td>
-                  </tr>
-                ))}
+                {(() => {
+                  const cSwaps: any[] = Array.isArray(activeItemToPrint.data.swaps) ? activeItemToPrint.data.swaps : [];
+                  const itemIdSet = new Set(items.map((i: any) => i.id));
+                  const orphanSwaps = cSwaps.filter(s => !itemIdSet.has(s.new_item_id));
+                  return (
+                    <>
+                      {orphanSwaps.map((sw: any) => (
+                        <tr key={`c-sw-orphan-${sw.id}`} style={{ fontSize: '11px' }}>
+                          <td style={{ padding: '2px 0', verticalAlign: 'top' }}>{parseFloat(sw.old_quantity)}x</td>
+                          <td style={{ padding: '2px 0' }}>
+                            {sw.old_product_name} (Troca Cancelado)
+                            <div style={{ fontSize: '9px' }}>
+                              Atend.: {sw.original_attendant} | Troca: {sw.swapped_by}{sw.authorized_by ? ` | Aut.: ${sw.authorized_by}` : ''}
+                            </div>
+                          </td>
+                          <td style={{ textAlign: 'right', padding: '2px 0', textDecoration: 'line-through', whiteSpace: 'nowrap' }}>
+                            R$ {Number(sw.old_total || 0).toFixed(2).replace('.', ',')}
+                          </td>
+                        </tr>
+                      ))}
+                      {items.map((item: any) => {
+                        const matched = cSwaps.filter(s => s.new_item_id === item.id);
+                        const disc = (activeItemToPrint.data.item_discounts || []).find((d: any) => d.item_id === item.id);
+                        return (
+                          <React.Fragment key={item.id}>
+                            {matched.map((sw: any) => (
+                              <tr key={`c-sw-${sw.id}`} style={{ fontSize: '11px' }}>
+                                <td style={{ padding: '2px 0', verticalAlign: 'top' }}>{parseFloat(sw.old_quantity)}x</td>
+                                <td style={{ padding: '2px 0' }}>
+                                  {sw.old_product_name} (Troca Cancelado)
+                                  <div style={{ fontSize: '9px' }}>
+                                    Atend.: {sw.original_attendant} | Troca: {sw.swapped_by}{sw.authorized_by ? ` | Aut.: ${sw.authorized_by}` : ''}
+                                  </div>
+                                </td>
+                                <td style={{ textAlign: 'right', padding: '2px 0', textDecoration: 'line-through', whiteSpace: 'nowrap' }}>
+                                  R$ {Number(sw.old_total || 0).toFixed(2).replace('.', ',')}
+                                </td>
+                              </tr>
+                            ))}
+                            <tr>
+                              <td style={{ padding: '2px 0', verticalAlign: 'top' }}>{parseFloat(item.quantity)}x</td>
+                              <td style={{ padding: '2px 0' }}>
+                                {item.products?.name}
+                                {item.products?.parent && ` (${item.products.parent.name})`}
+                                {item.attendant_name ? ` (${item.attendant_name.trim().split(' ')[0]})` : ''}
+                                {disc && (
+                                  <div style={{ fontSize: '9px', marginTop: '1px' }}>
+                                    Desc. Gerente: -R$ {Number(disc.discount_amount || 0).toFixed(2).replace('.', ',')} | Aut.: {disc.authorized_by}
+                                  </div>
+                                )}
+                                {item.modifiers && item.modifiers.length > 0 && (
+                                  <div style={{ fontSize: '10px', marginTop: '2px' }}>
+                                    {item.modifiers.map((m: any, mIdx: number) => (
+                                      <div key={mIdx}>+ {m.product?.name}</div>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ textAlign: 'right', padding: '2px 0', whiteSpace: 'nowrap' }}>
+                                {disc && (
+                                  <div style={{ fontSize: '10px', textDecoration: 'line-through' }}>
+                                    R$ {Number(disc.original_total || 0).toFixed(2).replace('.', ',')}
+                                  </div>
+                                )}
+                                <div>R$ {(item.quantity * item.price_at_time).toFixed(2).replace('.', ',')}</div>
+                              </td>
+                            </tr>
+                          </React.Fragment>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
               </tbody>
             </table>
 

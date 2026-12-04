@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
 import { Link } from 'react-router-dom';
+import { CashierModals, ClosedCashierReceiptBanner } from '../components/CashierModals';
+import { ItemDiscountModal } from '../components/ItemDiscountModal';
 
 import {
   Search, Plus, Minus, ShoppingCart, User, CreditCard,
@@ -48,6 +50,30 @@ export default function Waiter() {
   const [isConsumptionOpen, setIsConsumptionOpen] = useState(false);
   const [itemToSwap, setItemToSwap] = useState<any>(null);
   const [swapSearchTerm, setSwapSearchTerm] = useState('');
+  const [discountTarget, setDiscountTarget] = useState<{ item: any; managerName: string } | null>(null);
+
+  const handleOpenItemDiscount = async (item: any) => {
+    const isAdmin = localStorage.getItem('pos_role') === 'admin';
+    if (isAdmin) {
+      const mgrName = (localStorage.getItem('pos_employee_name') || 'Gerente').trim().split(' ')[0];
+      setDiscountTarget({ item, managerName: mgrName });
+      return;
+    }
+    const pin = window.prompt(
+      `🔐 DESCONTO NO PRODUTO (SOMENTE GERENTE)\n\nItem: ${item.quantity}x ${item.product_name} (R$ ${(Number(item.price_at_time || 0) * Number(item.quantity || 1)).toFixed(2)})\n\nDigite o PIN de Gerente para autorizar:`
+    );
+    if (!pin) return;
+    try {
+      const check = await api.verifyAdminPinWithName(pin);
+      if (!check.valid || !check.name) {
+        alert('❌ PIN incorreto ou sem permissão de Gerente.');
+        return;
+      }
+      setDiscountTarget({ item, managerName: check.name });
+    } catch {
+      alert('❌ Erro ao validar PIN de Gerente.');
+    }
+  };
 
   // Merge order state
   const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
@@ -97,12 +123,55 @@ export default function Waiter() {
   const [isProcessingSplit, setIsProcessingSplit] = useState(false);
   const [splitInputAmount, setSplitInputAmount] = useState('');
   const [splitPeopleCount, setSplitPeopleCount] = useState<string>('');
+  const [paymentConfirmStep, setPaymentConfirmStep] = useState<'close' | 'partial' | null>(null);
 
   // Open Orders Panel State
   const [openOrders, setOpenOrders] = useState<any[]>([]);
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
   const [cashierOrderCount, setCashierOrderCount] = useState<number>(0);
   const [isEmployeeListOpen, setIsEmployeeListOpen] = useState(false);
+  const [cashierGate, setCashierGate] = useState<{ checked: boolean; isOpen: boolean; data: any }>({ checked: false, isOpen: true, data: null });
+  const [activeCashierModal, setActiveCashierModal] = useState<'open' | 'sangria' | 'close' | null>(null);
+  const [lastClosedSession, setLastClosedSession] = useState<any>(null);
+
+  const checkCashierGate = async () => {
+    try {
+      const res = await api.getCashierStatus();
+      setCashierGate({ checked: true, isOpen: res?.status === 'open', data: res });
+    } catch {
+      setCashierGate(prev => ({ ...prev, checked: true }));
+    }
+  };
+
+  const handleOpenCashierClick = async () => {
+    await checkCashierGate();
+    setActiveCashierModal('open');
+  };
+
+  const handleSangriaClick = async () => {
+    const isAdmin = localStorage.getItem('pos_role') === 'admin';
+    if (!isAdmin) {
+      const pin = window.prompt('🔐 Somente o Gerente tem permissão para fazer Sangria / Reforço.\n\nDigite o PIN de Gerente para continuar:');
+      if (!pin) return;
+      try {
+        const valid = await api.verifyAdminPin(pin);
+        if (!valid) {
+          alert('❌ PIN incorreto ou sem permissão de Gerente. Sangria bloqueada.');
+          return;
+        }
+      } catch {
+        alert('❌ Erro ao verificar PIN de Gerente.');
+        return;
+      }
+    }
+    await checkCashierGate();
+    setActiveCashierModal('sangria');
+  };
+
+  const handleCloseCashierClick = async () => {
+    await checkCashierGate();
+    setActiveCashierModal('close');
+  };
 
   const handleOpenRefundModal = async () => {
     const rawPulseira = window.prompt("Digite o número da comanda (ex: 001) para estornar itens:");
@@ -161,6 +230,12 @@ export default function Waiter() {
     api.getCategories().then(setCategories);
     api.getSettings().then(setSettings);
     loadOpenOrders();
+  }, []);
+
+  useEffect(() => {
+    checkCashierGate();
+    const gateInterval = setInterval(checkCashierGate, 8000);
+    return () => clearInterval(gateInterval);
   }, []);
 
   useEffect(() => {
@@ -280,23 +355,93 @@ export default function Waiter() {
 
   const handleSwapItem = async (newProduct: any) => {
     if (!itemToSwap || !currentOrder) return;
+    if (newProduct.type === 'variable') {
+      alert('Para trocar, por favor selecione a variante final (sub-produto).');
+      return;
+    }
+
+    const qty = Number(itemToSwap.quantity || 1);
+    const oldPrice = Number(itemToSwap.price_at_time || 0) * qty;
+    const newPrice = Number(newProduct.price || 0) * qty;
+    const diff = newPrice - oldPrice;
+    const diffText = Math.abs(diff) < 0.01
+      ? 'Mesmo valor na comanda'
+      : diff > 0
+        ? `Diferença na comanda: + R$ ${diff.toFixed(2)}`
+        : `Diferença na comanda: - R$ ${Math.abs(diff).toFixed(2)}`;
+
+    const parentProduct = newProduct.parent_id ? products.find(pr => pr.id === newProduct.parent_id) : null;
+    const displayNewName = parentProduct ? `${parentProduct.name} - ${newProduct.name}` : newProduct.name;
+
+    // Verificar regras de segurança das Configurações (limite R$ 200 e bloqueio de valor menor)
+    let authorizedByManager: string | null = null;
+    const isAdmin = localStorage.getItem('pos_role') === 'admin';
+    if (!isAdmin) {
+      let cfg = settings;
+      try {
+        const freshSettings = await api.getSettings();
+        if (freshSettings) cfg = freshSettings;
+      } catch {}
+
+      const limitVal = parseFloat(cfg?.swap_manager_limit ?? '200');
+      const swapLimit = isNaN(limitVal) ? 200 : limitVal;
+      const blockDowngrade = (cfg?.swap_block_downgrade ?? 'true') === 'true';
+      const maxVal = Math.max(oldPrice, newPrice);
+      const isDowngrade = newPrice < oldPrice - 0.01;
+
+      let reasonRequireManager = '';
+      if (swapLimit > 0 && maxVal >= swapLimit) {
+        reasonRequireManager = `Troca envolvendo valor de R$ ${maxVal.toFixed(2)} (limite sem gerente: R$ ${swapLimit.toFixed(2)}).`;
+      } else if (blockDowngrade && isDowngrade) {
+        reasonRequireManager = `Troca para produto de valor menor (R$ ${oldPrice.toFixed(2)} → R$ ${newPrice.toFixed(2)}).`;
+      }
+
+      if (reasonRequireManager) {
+        const pin = window.prompt(
+          `🔐 AUTORIZAÇÃO DO GERENTE OBRIGATÓRIA\n\n${reasonRequireManager}\n\nDigite o PIN de Gerente para liberar esta troca:`
+        );
+        if (!pin) return;
+        try {
+          const check = await api.verifyAdminPinWithName(pin);
+          if (!check.valid) {
+            alert('❌ PIN incorreto ou sem permissão de Gerente. Troca bloqueada.');
+            return;
+          }
+          authorizedByManager = check.name;
+        } catch {
+          alert('❌ Erro ao validar PIN de Gerente.');
+          return;
+        }
+      }
+    } else {
+      authorizedByManager = (localStorage.getItem('pos_employee_name') || 'Gerente').trim().split(' ')[0];
+    }
+
+    const ok = window.confirm(
+      `Confirmar troca de produto?\n\n` +
+      `❌ Cancelado na Troca: ${qty}x ${itemToSwap.product_name} (R$ ${oldPrice.toFixed(2)})\n   ↳ Volta automaticamente para o estoque\n\n` +
+      `✅ Novo Pedido: ${qty}x ${displayNewName} (R$ ${newPrice.toFixed(2)})\n   ↳ Baixa automaticamente do estoque\n\n` +
+      `${diffText}` +
+      `${authorizedByManager ? `\n🔐 Autorizado por Gerente: ${authorizedByManager}` : ''}`
+    );
+    if (!ok) return;
+
     setIsLoading(true);
     try {
-      if (newProduct.type === 'variable') {
-         alert('Para trocar, por favor selecione a variante final (sub-produto).');
-         setIsLoading(false);
-         return;
-      }
-      await api.swapOrderItem(currentOrder.id, itemToSwap.id, newProduct.id);
+      await api.swapOrderItem(currentOrder.id, itemToSwap.id, newProduct.id, authorizedByManager);
       
       setItemToSwap(null);
       setSwapSearchTerm('');
       
-      const updated = await api.getOrder(pulseira);
+      const [updated, refreshedProducts] = await Promise.all([
+        api.getOrder(pulseira),
+        api.getProducts()
+      ]);
       setCurrentOrder(updated);
-      alert('Produto trocado com sucesso!');
-    } catch(err) {
-      alert('Erro ao trocar produto.');
+      setProducts(refreshedProducts);
+      alert(`Produto trocado com sucesso!\n\n${itemToSwap.product_name} (Troca Cancelado) → ${displayNewName}\n(Estoque atualizado automaticamente)`);
+    } catch(err: any) {
+      alert(err?.message || 'Erro ao trocar produto.');
       console.error(err);
     } finally {
       setIsLoading(false);
@@ -823,6 +968,7 @@ export default function Waiter() {
         alert(`Conta fechada com sucesso!\n\n💰 DEVOLVER TROCO AO CLIENTE: R$ ${totalTroco.toFixed(2)}`);
       }
 
+      setPaymentConfirmStep(null);
       setIsPaymentModalOpen(false);
       setSplitEntries([]);
       setSplitInputAmount('');
@@ -900,6 +1046,7 @@ export default function Waiter() {
         if (updatedCurrent) setCurrentOrder(updatedCurrent);
       }
 
+      setPaymentConfirmStep(null);
       setSplitEntries([]);
       setSplitInputAmount('');
       setSplitPeopleCount('');
@@ -999,16 +1146,101 @@ export default function Waiter() {
     return true; // Show all if no category selected
   });
 
-  const swapFilteredProducts = products.filter(p => {
-    if (swapSearchTerm) {
-      const term = swapSearchTerm.toLowerCase();
-      // Durante a troca, só mostramos os finais (simples/composition ou os próprios "sub-produtos" variaveis)
-      if (p.type === 'variable') return false; 
-      return p.name?.toLowerCase().includes(term);
+  const swapFilteredProducts = (() => {
+    const swapSourceProduct = itemToSwap ? products.find(p => p.id === itemToSwap.product_id) : null;
+    const validCandidates = products.filter(p => p.type !== 'variable' && p.id !== itemToSwap?.product_id);
+
+    if (swapSearchTerm.trim()) {
+      const term = swapSearchTerm.trim().toLowerCase();
+      return validCandidates.filter(p => {
+        const parentName = p.parent_id ? (products.find(pr => pr.id === p.parent_id)?.name || '') : '';
+        return (
+          p.name?.toLowerCase().includes(term) ||
+          parentName.toLowerCase().includes(term) ||
+          p.category_name?.toLowerCase().includes(term)
+        );
+      }).slice(0, 40);
     }
-    // Mostra tudo se nao tiver pesquisa? Muito confuso. Devolve so os 20 primeiros
-    return !p.parent_id;
-  }).slice(0, 30);
+
+    // Sem termo de busca: prioriza itens do mesmo produto pai ou mesma categoria para agilizar (ex: Coca -> Fanta, Batata -> Frango)
+    return [...validCandidates]
+      .sort((a, b) => {
+        const aSameParent = swapSourceProduct?.parent_id && a.parent_id === swapSourceProduct.parent_id ? 2 : 0;
+        const bSameParent = swapSourceProduct?.parent_id && b.parent_id === swapSourceProduct.parent_id ? 2 : 0;
+        const aSameCat = swapSourceProduct?.category_id && a.category_id === swapSourceProduct.category_id ? 1 : 0;
+        const bSameCat = swapSourceProduct?.category_id && b.category_id === swapSourceProduct.category_id ? 1 : 0;
+        const diffScore = (bSameParent + bSameCat) - (aSameParent + aSameCat);
+        if (diffScore !== 0) return diffScore;
+        return (a.name || '').localeCompare(b.name || '');
+      })
+      .slice(0, 40);
+  })();
+
+  // Trava Global: nenhuma movimentação (comandas/vendas/pagamentos) pode ocorrer com o caixa FECHADO.
+  // O primeiro garçom (ou gerente) pode abrir o caixa aqui mesmo; assim que abrir, todos os outros PCs e celulares destravam automaticamente.
+  if (cashierGate.checked && !cashierGate.isOpen) {
+    const prevDrawer = cashierGate.data?.last_session ? Number(cashierGate.data.last_session.final_balance || 0) : null;
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-4">
+        <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-sm p-8 text-center space-y-5 shadow-2xl">
+          <div className="space-y-2">
+            <span className="inline-block px-3.5 py-1 rounded-full bg-red-500/15 border border-red-500/30 text-red-400 text-xs font-black tracking-wider uppercase">
+              🔒 CAIXA FECHADO
+            </span>
+            <h2 className="text-xl font-black text-white pt-1">Abrir Caixa para Iniciar</h2>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Nenhuma comanda ou pagamento pode ser feito antes de abrir o caixa. Assim que o primeiro aparelho abrir, todos os outros PCs e celulares serão liberados automaticamente.
+            </p>
+          </div>
+
+          {lastClosedSession && (
+            <ClosedCashierReceiptBanner
+              session={lastClosedSession}
+              establishmentName={settings.establishment_name}
+              onDismiss={() => setLastClosedSession(null)}
+            />
+          )}
+
+          <div className="space-y-2.5 pt-1">
+            <button
+              onClick={handleOpenCashierClick}
+              className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black text-sm transition-colors shadow-lg shadow-emerald-900/30"
+            >
+              🔓 ABRIR CAIXA
+            </button>
+            {prevDrawer !== null && (
+              <p className="text-xs text-slate-400">
+                Último fechamento deixou <strong className="text-white font-mono">R$ {prevDrawer.toFixed(2)}</strong> na gaveta
+              </p>
+            )}
+            <button
+              onClick={checkCashierGate}
+              className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-bold text-xs transition-colors border border-slate-700 flex items-center justify-center gap-2"
+            >
+              <RefreshCw size={14} /> Atualizar Status
+            </button>
+            <Link
+              to="/"
+              className="block w-full py-2 text-slate-400 hover:text-white text-xs font-semibold transition-colors"
+            >
+              ← Voltar ao Início
+            </Link>
+          </div>
+        </div>
+
+        <CashierModals
+          activeModal={activeCashierModal}
+          cashierStatus={cashierGate.data}
+          onClose={() => setActiveCashierModal(null)}
+          onSuccess={async (closed) => {
+            if (closed) setLastClosedSession(closed);
+            await checkCashierGate();
+            loadOpenOrders();
+          }}
+        />
+      </div>
+    );
+  }
 
   if (view === 'home') {
     const employeeOrders = openOrders.filter(order => {
@@ -1024,12 +1256,29 @@ export default function Waiter() {
       <div className="min-h-screen bg-slate-950 text-slate-200 flex flex-col">
         {/* Top Bar */}
         <header className="sticky top-0 z-40 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 py-3">
-          <div className="flex items-center justify-between mb-3">
-            <Link to="/" className="p-2 bg-slate-800 border border-slate-700 rounded-lg text-slate-400 hover:text-white transition-colors" title="Início">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <Link to="/" className="p-2 bg-slate-800 border border-slate-700 rounded-lg text-slate-400 hover:text-white transition-colors shrink-0" title="Início">
               <Home size={18} />
             </Link>
-            <h1 className="text-lg font-extrabold text-white tracking-tight">Painel do Garçom</h1>
-            <div className="w-8" />
+            <h1 className="text-base sm:text-lg font-extrabold text-white tracking-tight truncate">Painel do Garçom</h1>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={handleSangriaClick}
+                title="Sangria / Reforço de Troco (Somente Gerente)"
+                className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-amber-300 text-xs font-bold transition-colors flex items-center gap-1"
+              >
+                <span>💸</span>
+                <span className="hidden xs:inline sm:inline">Sangria</span>
+              </button>
+              <button
+                onClick={handleCloseCashierClick}
+                title="Fechar Caixa"
+                className="px-2.5 py-1.5 bg-red-600/90 hover:bg-red-500 border border-red-500/60 rounded-lg text-white text-xs font-bold transition-colors flex items-center gap-1 shadow-sm"
+              >
+                <span>🔒</span>
+                <span>Fechar</span>
+              </button>
+            </div>
           </div>
 
           {/* Single-line: Input + Acessar + Vincular */}
@@ -1342,6 +1591,16 @@ export default function Waiter() {
           </div>
         )}
 
+        <CashierModals
+          activeModal={activeCashierModal}
+          cashierStatus={cashierGate.data}
+          onClose={() => setActiveCashierModal(null)}
+          onSuccess={async (closed) => {
+            if (closed) setLastClosedSession(closed);
+            await checkCashierGate();
+            loadOpenOrders();
+          }}
+        />
       </div>
     );
   }
@@ -2354,13 +2613,24 @@ export default function Waiter() {
                     <input
                       type="checkbox"
                       checked={includeServiceFee}
-                      onChange={(e) => setIncludeServiceFee(e.target.checked)}
+                      onChange={(e) => {
+                        setIncludeServiceFee(e.target.checked);
+                        setSplitEntries([]);
+                        setPaymentConfirmStep(null);
+                      }}
                       className="rounded border-slate-700 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
                     />
                     Taxa de Serviço (10%)
                   </label>
                   <span className="text-slate-200 font-medium">
-                    R$ {(includeServiceFee ? ordersToPay.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0) * 0.1 : 0).toFixed(2)}
+                    R$ {(() => {
+                      const consumption = ordersToPay.reduce((acc, order) => acc + order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0), 0);
+                      const totalDiscount = ordersToPay.reduce((acc, order) => {
+                        const sub = order.items.reduce((sum: number, item: any) => sum + (item.price_at_time * item.quantity), 0);
+                        return acc + (Math.min(sub, order.discount_cap || 0) * ((order.discount_percentage || 0) / 100));
+                      }, 0);
+                      return (includeServiceFee ? (consumption - totalDiscount) * 0.1 : 0).toFixed(2);
+                    })()}
                   </span>
                 </div>
 
@@ -2373,7 +2643,11 @@ export default function Waiter() {
                       min="0"
                       step="1"
                       value={coverFee}
-                      onChange={(e) => setCoverFee(parseFloat(e.target.value) || 0)}
+                      onChange={(e) => {
+                        setCoverFee(parseFloat(e.target.value) || 0);
+                        setSplitEntries([]);
+                        setPaymentConfirmStep(null);
+                      }}
                       className="w-20 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-right text-slate-200 focus:ring-1 focus:ring-blue-500 outline-none"
                     />
                   </div>
@@ -2662,25 +2936,212 @@ export default function Waiter() {
                       <span className="text-lg">{remaining <= 0.01 ? 'Pago' : `R$ ${remaining.toFixed(2)}`}</span>
                     </div>
 
-                    {/* Confirm buttons */}
+                    {/* Confirm buttons — abrem a Etapa 2 de confirmação antes de gravar */}
                     <div className="flex gap-2">
                       <button
-                        onClick={handlePartialPayment}
+                        onClick={() => setPaymentConfirmStep('partial')}
                         disabled={splitEntries.length === 0 || remaining <= 0.01 || isProcessingSplit}
                         className="flex-1 py-3 bg-amber-600 hover:bg-amber-500 disabled:opacity-30 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-colors text-sm flex justify-center items-center gap-2"
                       >
-                        {isProcessingSplit ? <span className="animate-spin">⏳</span> : null}
                         Pgto. Parcial
                       </button>
                       <button
-                        onClick={handleSplitPayment}
-                        disabled={splitEntries.length === 0 || remaining > 0.01 || isProcessingSplit}
+                        onClick={() => setPaymentConfirmStep('close')}
+                        disabled={splitEntries.length === 0 || Math.abs((finalTotal - alreadyPaid) - totalPaid) > 0.02 || isProcessingSplit}
                         className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-30 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-colors text-sm flex justify-center items-center gap-2"
                       >
-                        {isProcessingSplit ? <span className="animate-spin">⏳</span> : null}
-                        Fechar Conta
+                        Fechar Conta →
                       </button>
                     </div>
+
+                    {/* ETAPA 2 — TELA DE CONFIRMAÇÃO FINAL DE PAGAMENTO (ANTI-ERRO DE CAIXA) */}
+                    {paymentConfirmStep && (() => {
+                      const methodUpper: Record<string, string> = {
+                        cash: 'DINHEIRO',
+                        debit: 'DÉBITO',
+                        credit: 'CRÉDITO',
+                        pix: 'PIX'
+                      };
+                      const cashEntriesTotal = splitEntries
+                        .filter((e: any) => e.method === 'cash')
+                        .reduce((s: number, e: any) => s + e.amount, 0);
+                      const hasCash = cashEntriesTotal > 0;
+                      const singleEntry = splitEntries.length === 1 ? splitEntries[0] : null;
+                      const confirmBtnLabel = singleEntry
+                        ? `✅ CONFIRMAR R$ ${totalPaid.toFixed(2)} EM ${methodUpper[singleEntry.method] || singleEntry.method.toUpperCase()}`
+                        : `✅ CONFIRMAR R$ ${totalPaid.toFixed(2)} (PAGAMENTO DIVIDIDO)`;
+                      const confirmBtnColor = singleEntry
+                        ? (singleEntry.method === 'cash'
+                            ? 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-900/40'
+                            : singleEntry.method === 'debit'
+                              ? 'bg-blue-600 hover:bg-blue-500 shadow-blue-900/40'
+                              : singleEntry.method === 'credit'
+                                ? 'bg-purple-600 hover:bg-purple-500 shadow-purple-900/40'
+                                : 'bg-cyan-600 hover:bg-cyan-500 shadow-cyan-900/40')
+                        : 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-900/40';
+
+                      const handleQuickSwitchMethod = (entryId: string, newMethod: string) => {
+                        setSplitEntries((prev: any[]) =>
+                          prev.map((item: any) => {
+                            if (item.id !== entryId) return item;
+                            if (newMethod === 'cash') {
+                              return { ...item, method: 'cash', tendered: item.tendered || item.amount, change: item.change || 0 };
+                            }
+                            return { ...item, method: newMethod, tendered: undefined, change: undefined };
+                          })
+                        );
+                      };
+
+                      return (
+                        <div className="fixed inset-0 bg-black/90 backdrop-blur-md flex items-center justify-center z-[60] p-4">
+                          <div className="bg-slate-900 border-2 border-amber-500/60 rounded-2xl w-full max-w-md p-5 shadow-2xl max-h-[92vh] overflow-y-auto space-y-4 animate-in fade-in zoom-in duration-150">
+                            <div className="text-center border-b border-slate-800 pb-3">
+                              <span className="inline-block px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[11px] font-black uppercase tracking-wider mb-1.5">
+                                ⚠️ Etapa 2 de 2 — Conferência Final
+                              </span>
+                              <h3 className="text-lg font-black text-white">
+                                {paymentConfirmStep === 'partial' ? 'Confirmar Pagamento Parcial' : 'Confirmar Fechamento de Conta'}
+                              </h3>
+                              <p className="text-xs text-slate-400 mt-0.5">
+                                {ordersToPay.map((o: any) => `#${o.pulseira} ${o.customer_name || ''}`).join(' • ')}
+                              </p>
+                            </div>
+
+                            {/* Demonstrativo Real com 10% explícito */}
+                            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5 text-xs">
+                              <div className="flex justify-between text-slate-400">
+                                <span>Consumo dos Itens:</span>
+                                <span className="font-mono text-slate-200 font-semibold">R$ {consumption.toFixed(2)}</span>
+                              </div>
+                              {totalDiscount > 0 && (
+                                <div className="flex justify-between text-blue-400 font-semibold">
+                                  <span>Desconto Aplicado:</span>
+                                  <span className="font-mono">- R$ {totalDiscount.toFixed(2)}</span>
+                                </div>
+                              )}
+                              <div className={`flex justify-between items-center px-2.5 py-1.5 rounded-lg border font-bold ${includeServiceFee ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-amber-500/10 border-amber-500/30 text-amber-300'}`}>
+                                <span>{includeServiceFee ? '✅ Taxa de Serviço (10% INCLUÍDA):' : '❌ Taxa de Serviço (SEM 10%):'}</span>
+                                <span className="font-mono">{includeServiceFee ? `+ R$ ${service.toFixed(2)}` : 'R$ 0.00'}</span>
+                              </div>
+                              {coverFee > 0 && (
+                                <div className="flex justify-between text-slate-400">
+                                  <span>Couvert Artístico:</span>
+                                  <span className="font-mono text-slate-200">+ R$ {coverFee.toFixed(2)}</span>
+                                </div>
+                              )}
+                              {alreadyPaid > 0 && (
+                                <div className="flex justify-between text-slate-400">
+                                  <span>Já Pago Anteriormente:</span>
+                                  <span className="font-mono text-slate-300">- R$ {alreadyPaid.toFixed(2)}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between items-center pt-2 border-t border-slate-800 text-sm font-black text-white">
+                                <span>{paymentConfirmStep === 'partial' ? 'VALOR PAGO AGORA:' : 'TOTAL REAL A PAGAR:'}</span>
+                                <span className="text-lg font-mono text-emerald-400">R$ {totalPaid.toFixed(2)}</span>
+                              </div>
+                              {paymentConfirmStep === 'partial' && (
+                                <div className="flex justify-between text-[11px] text-amber-400 font-semibold">
+                                  <span>Restará em aberto na comanda:</span>
+                                  <span className="font-mono">R$ {remaining.toFixed(2)}</span>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Forma(s) de pagamento escolhidas + Troca rápida na própria Etapa 2 */}
+                            <div className="space-y-2.5">
+                              {splitEntries.map((e: any) => (
+                                <div key={e.id} className={`p-3.5 rounded-xl border-2 space-y-2.5 ${methodBadge[e.method]}`}>
+                                  <div className="flex justify-between items-center">
+                                    <div>
+                                      <span className="text-[10px] uppercase font-bold opacity-80 block">Forma de Pagamento Escolhida</span>
+                                      <span className="text-lg font-black">{methodLabels[e.method]}</span>
+                                    </div>
+                                    <span className="text-2xl font-black font-mono">R$ {e.amount.toFixed(2)}</span>
+                                  </div>
+
+                                  {e.method === 'cash' && e.tendered && e.tendered > e.amount && (
+                                    <div className="p-2 rounded-lg bg-slate-950/70 border border-amber-500/40 flex justify-between items-center text-xs">
+                                      <span className="text-slate-300">Recebe nota: <strong className="text-white">R$ {Number(e.tendered).toFixed(2)}</strong></span>
+                                      <span className="text-amber-300 font-black">💰 Troco: R$ {Number(e.change || 0).toFixed(2)}</span>
+                                    </div>
+                                  )}
+
+                                  {/* Botões rápidos para trocar forma de pagamento caso clicou errado */}
+                                  <div className="pt-2 border-t border-white/10">
+                                    <span className="text-[11px] text-slate-300 font-semibold block mb-1.5">
+                                      Clicou errado? Troque a forma de pagamento aqui:
+                                    </span>
+                                    <div className="grid grid-cols-4 gap-1.5">
+                                      {(['cash', 'debit', 'credit', 'pix'] as const).map((m) => (
+                                        <button
+                                          key={m}
+                                          type="button"
+                                          disabled={isProcessingSplit}
+                                          onClick={() => handleQuickSwitchMethod(e.id, m)}
+                                          className={`py-1.5 px-1 rounded-lg text-[11px] font-bold border transition-all ${
+                                            e.method === m
+                                              ? `${methodColors[m]} ring-2 ring-white scale-[1.02]`
+                                              : 'bg-slate-900/80 border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white'
+                                          }`}
+                                        >
+                                          {m === 'cash' ? '💵 Dinheiro' : m === 'debit' ? '💳 Débito' : m === 'credit' ? '💳 Crédito' : '💠 PIX'}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+
+                            {/* Aviso de destaque quando há entrada de DINHEIRO no caixa */}
+                            {hasCash && (
+                              <div className="p-3 bg-emerald-500/15 border-2 border-emerald-500/50 rounded-xl text-center space-y-1">
+                                <p className="text-xs font-black text-emerald-300 uppercase tracking-wide">
+                                  💵 Confirmar Entrada de Dinheiro no Caixa
+                                </p>
+                                <p className="text-sm font-bold text-white">
+                                  Entrará <span className="text-emerald-400 font-mono">R$ {cashEntriesTotal.toFixed(2)}</span> em espécie na gaveta
+                                </p>
+                                {totalTrocoAtual > 0.005 && (
+                                  <p className="text-xs font-black text-amber-300">
+                                    💰 Atenção: Devolver R$ {totalTrocoAtual.toFixed(2)} de troco ao cliente
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Botões de Ação Final */}
+                            <div className="space-y-2 pt-1">
+                              <button
+                                type="button"
+                                disabled={isProcessingSplit}
+                                onClick={paymentConfirmStep === 'partial' ? handlePartialPayment : handleSplitPayment}
+                                className={`w-full py-3.5 px-4 rounded-xl text-white font-black text-sm shadow-lg transition-all disabled:opacity-50 flex flex-col items-center justify-center ${confirmBtnColor}`}
+                              >
+                                <span className="flex items-center gap-2">
+                                  {isProcessingSplit ? <span className="animate-spin">⏳</span> : null}
+                                  {confirmBtnLabel}
+                                </span>
+                                {hasCash && (
+                                  <span className="text-[11px] font-semibold opacity-90 mt-0.5">
+                                    (Confirmar entrada de dinheiro no caixa)
+                                  </span>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isProcessingSplit}
+                                onClick={() => setPaymentConfirmStep(null)}
+                                className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-xl text-xs transition-colors border border-slate-700"
+                              >
+                                ⬅️ Voltar para ajustar 10% ou valores
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}
@@ -2694,6 +3155,7 @@ export default function Waiter() {
                     setIsLoading(true);
                     try {
                       await api.closeZeroOrder(currentOrder.id);
+                      setPaymentConfirmStep(null);
                       setIsPaymentModalOpen(false);
                       setSplitEntries([]);
                       setSplitInputAmount('');
@@ -2715,7 +3177,7 @@ export default function Waiter() {
                 </button>
               )}
               <button
-                onClick={() => { setIsPaymentModalOpen(false); setSplitEntries([]); setSplitInputAmount(''); setSplitPeopleCount(''); }}
+                onClick={() => { setPaymentConfirmStep(null); setIsPaymentModalOpen(false); setSplitEntries([]); setSplitInputAmount(''); setSplitPeopleCount(''); }}
                 className="w-full py-2 text-slate-400 hover:text-white transition-colors"
               >
                 Cancelar
@@ -2728,8 +3190,11 @@ export default function Waiter() {
       {isConsumptionOpen && currentOrder && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-sm p-6 shadow-2xl animate-in fade-in zoom-in duration-200 flex flex-col max-h-[80vh]">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-xl font-bold text-white">Consumo Atual</h3>
+            <div className="flex justify-between items-center mb-3">
+              <div>
+                <h3 className="text-xl font-bold text-white">Consumo Atual</h3>
+                <p className="text-[11px] text-blue-400">🔄 Os 2 últimos produtos podem ser trocados</p>
+              </div>
               <button onClick={() => setIsConsumptionOpen(false)} className="text-slate-400 hover:text-white">
                 <X size={24} />
               </button>
@@ -2737,48 +3202,126 @@ export default function Waiter() {
 
             <div className="flex-1 overflow-y-auto space-y-2 pr-2">
               {(() => {
-                const items = currentOrder.items;
+                const items = currentOrder.items || [];
                 const lastTwoIds = new Set(
                   [...items]
                     .sort((a: any, b: any) => b.id - a.id)
                     .slice(0, 2)
                     .map((i: any) => i.id)
                 );
-                return items.map((item: any) => {
-                  const isRecent = lastTwoIds.has(item.id);
-                  const att = item.attendant_name ? ` (${item.attendant_name.trim().split(' ')[0]})` : '';
-                  return (
-                    <div key={item.id} className={`flex justify-between items-center p-3 rounded-lg border ${isRecent ? 'bg-blue-500/5 border-blue-500/20' : 'bg-slate-800/30 border-slate-800/50'}`}>
-                      <div>
-                        <p className="font-medium text-slate-200">{item.product_name}{att}</p>
-                        <p className="text-xs text-slate-500">{item.quantity}x R$ {item.price_at_time?.toFixed(2)}</p>
-                        {item.modifiers && item.modifiers.length > 0 && (
-                          <div className="pl-2 mt-1 border-l-2 border-slate-700 space-y-0.5">
-                            {item.modifiers.map((m: any, mIdx: number) => (
-                              <p key={mIdx} className="text-[10px] text-slate-400">
-                                • {m.product?.name || m.product_name || 'Opção'}
-                              </p>
-                            ))}
+                const orderSwaps: any[] = Array.isArray(currentOrder.swaps) ? currentOrder.swaps : [];
+                const renderedSwapIds = new Set<string>();
+                const itemIds = new Set(items.map((i: any) => i.id));
+                const orphanSwaps = orderSwaps.filter(s => !itemIds.has(s.new_item_id));
+
+                return (
+                  <>
+                    {orphanSwaps.map((sw: any) => (
+                      <div key={`sw-orphan-${sw.id}`} className="flex justify-between items-center p-2.5 rounded-lg bg-red-950/20 border border-red-900/30 opacity-80">
+                        <div>
+                          <p className="font-medium text-slate-400 text-sm">
+                            {sw.old_quantity}x {sw.old_product_name} <span className="text-red-400 text-xs font-bold">(Troca Cancelado)</span>
+                          </p>
+                          <p className="text-[10px] text-slate-500">
+                            Atend.: {sw.original_attendant} • Troca: {sw.swapped_by}
+                            {sw.authorized_by ? ` • Aut.: ${sw.authorized_by}` : ''}
+                          </p>
+                        </div>
+                        <span className="font-mono font-bold text-slate-400 text-sm line-through decoration-2 shrink-0 ml-2">
+                          R$ {Number(sw.old_total || 0).toFixed(2).replace('.', ',')}
+                        </span>
+                      </div>
+                    ))}
+                    {items.map((item: any) => {
+                      const isRecent = lastTwoIds.has(item.id);
+                      const att = item.attendant_name ? ` (${item.attendant_name.trim().split(' ')[0]})` : '';
+                      const matchedSwaps = orderSwaps.filter(s => s.new_item_id === item.id && !renderedSwapIds.has(s.id));
+                      matchedSwaps.forEach(s => renderedSwapIds.add(s.id));
+
+                      return (
+                        <React.Fragment key={item.id}>
+                          {matchedSwaps.map((sw: any) => (
+                            <div key={`sw-${sw.id}`} className="flex justify-between items-center p-2.5 rounded-lg bg-red-950/20 border border-red-900/30 opacity-85">
+                              <div>
+                                <p className="font-medium text-slate-400 text-sm">
+                                  {sw.old_quantity}x {sw.old_product_name} <span className="text-red-400 text-xs font-bold">(Troca Cancelado)</span>
+                                </p>
+                                <p className="text-[10px] text-slate-500">
+                                  Atend.: {sw.original_attendant} • Troca: {sw.swapped_by}
+                                  {sw.authorized_by ? ` • Aut.: ${sw.authorized_by}` : ''}
+                                </p>
+                              </div>
+                              <span className="font-mono font-bold text-slate-400 text-sm line-through decoration-2 shrink-0 ml-2">
+                                R$ {Number(sw.old_total || 0).toFixed(2).replace('.', ',')}
+                              </span>
+                            </div>
+                          ))}
+                          <div className={`flex justify-between items-center p-3 rounded-lg border ${isRecent ? 'bg-blue-500/5 border-blue-500/20' : 'bg-slate-800/30 border-slate-800/50'}`}>
+                            {(() => {
+                              const disc = (currentOrder.item_discounts || []).find((d: any) => d.item_id === item.id);
+                              const itemTotalNow = (item.quantity || 0) * (item.price_at_time || 0);
+                              return (
+                                <>
+                                  <div className="min-w-0 pr-2">
+                                    <p className="font-medium text-slate-200">{item.product_name}{att}</p>
+                                    <p className="text-xs text-slate-500">{item.quantity}x R$ {item.price_at_time?.toFixed(2)}</p>
+                                    {disc && (
+                                      <p className="text-[10px] text-amber-400 font-semibold mt-0.5">
+                                        🏷️ Desc. Gerente: -R$ {Number(disc.discount_amount || 0).toFixed(2).replace('.', ',')} • Aut.: {disc.authorized_by}
+                                        {disc.reason ? ` (${disc.reason})` : ''}
+                                      </p>
+                                    )}
+                                    {item.modifiers && item.modifiers.length > 0 && (
+                                      <div className="pl-2 mt-1 border-l-2 border-slate-700 space-y-0.5">
+                                        {item.modifiers.map((m: any, mIdx: number) => (
+                                          <p key={mIdx} className="text-[10px] text-slate-400">
+                                            • {m.product?.name || m.product_name || 'Opção'}
+                                          </p>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {isRecent && <span className="text-xs text-blue-400">recente</span>}
+                                  </div>
+                                  <div className="flex flex-col items-end gap-1 shrink-0">
+                                    <div className="text-right">
+                                      {disc && (
+                                        <span className="block text-[11px] font-mono text-slate-400 line-through decoration-2">
+                                          R$ {Number(disc.original_total || 0).toFixed(2).replace('.', ',')}
+                                        </span>
+                                      )}
+                                      <p className={`font-bold font-mono ${disc ? 'text-emerald-400' : 'text-slate-300'}`}>
+                                        R$ {itemTotalNow.toFixed(2).replace('.', ',')}
+                                      </p>
+                                    </div>
+                                    <div className="flex items-center gap-1">
+                                      {Number(item.price_at_time || 0) > 0 && (
+                                        <button
+                                          onClick={() => handleOpenItemDiscount(item)}
+                                          className="px-2 py-1 bg-amber-500/15 text-amber-300 hover:bg-amber-500 text-[11px] font-bold hover:text-slate-950 rounded transition-colors"
+                                          title="Aplicar desconto neste item (Somente Gerente)"
+                                        >
+                                          🏷️ Desc.
+                                        </button>
+                                      )}
+                                      {isRecent && (
+                                        <button
+                                          onClick={() => { setSwapSearchTerm(''); setItemToSwap(item); }}
+                                          className="px-2 py-1 bg-blue-500/20 text-blue-400 hover:bg-blue-500 text-[11px] font-bold hover:text-white rounded transition-colors"
+                                        >
+                                          🔄 Trocar
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                </>
+                              );
+                            })()}
                           </div>
-                        )}
-                        {isRecent && <span className="text-xs text-blue-400">recente</span>}
-                      </div>
-                      <div className="flex flex-col items-end gap-1">
-                        <p className="font-bold text-slate-300">
-                          R$ {((item.quantity || 0) * (item.price_at_time || 0)).toFixed(2)}
-                        </p>
-                        {isRecent && (
-                          <button
-                            onClick={() => setItemToSwap(item)}
-                            className="px-3 py-1 bg-blue-500/20 text-blue-400 hover:bg-blue-500 text-xs hover:text-white rounded transition-colors"
-                          >
-                            Trocar
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                });
+                        </React.Fragment>
+                      );
+                    })}
+                  </>
+                );
               })()}
               {currentOrder.items.length === 0 && (
                 <p className="text-center text-slate-500 py-8">Nenhum item consumido ainda.</p>
@@ -2806,6 +3349,18 @@ export default function Waiter() {
           </div>
         </div>
       )}
+
+      <ItemDiscountModal
+        item={discountTarget?.item || null}
+        orderId={currentOrder?.id || null}
+        authorizedBy={discountTarget?.managerName || null}
+        onClose={() => setDiscountTarget(null)}
+        onSuccess={async () => {
+          const updated = await api.getOrder(pulseira);
+          setCurrentOrder(updated);
+          loadOpenOrders();
+        }}
+      />
 
       {/* Fix Pulseira Modal */}
       {isFixModalOpen && (
@@ -2964,19 +3519,28 @@ export default function Waiter() {
             </div>
 
             <div className="flex-1 overflow-y-auto space-y-2 pr-2">
-              {swapFilteredProducts.map(product => (
-                <button
-                  key={product.id}
-                  onClick={() => handleSwapItem(product)}
-                  className="w-full flex justify-between items-center bg-slate-800/40 p-4 rounded-xl border border-slate-700 hover:border-emerald-500 transition-colors text-left"
-                >
-                  <div>
-                    <p className="font-bold text-slate-200">{product.name}</p>
-                    <p className="text-xs text-slate-400">{product.category_name}</p>
-                  </div>
-                  <span className="font-mono text-emerald-400 font-bold">R$ {product.price.toFixed(2)}</span>
-                </button>
-              ))}
+              {swapFilteredProducts.map(product => {
+                const parentProd = product.parent_id ? products.find(pr => pr.id === product.parent_id) : null;
+                return (
+                  <button
+                    key={product.id}
+                    disabled={isLoading}
+                    onClick={() => handleSwapItem(product)}
+                    className="w-full flex justify-between items-center bg-slate-800/40 p-3.5 rounded-xl border border-slate-700 hover:border-emerald-500 transition-colors text-left disabled:opacity-50"
+                  >
+                    <div>
+                      <p className="font-bold text-slate-200">
+                        {parentProd ? `${parentProd.name} — ${product.name}` : product.name}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        {product.category_name || 'Sem categoria'}
+                        {product.stock !== undefined && product.stock !== null ? ` • Estoque: ${Number(product.stock).toFixed(product.stock % 1 === 0 ? 0 : 2)}` : ''}
+                      </p>
+                    </div>
+                    <span className="font-mono text-emerald-400 font-bold shrink-0 ml-2">R$ {Number(product.price || 0).toFixed(2)}</span>
+                  </button>
+                );
+              })}
               {swapFilteredProducts.length === 0 && (
                 <p className="text-center text-slate-500 py-4">Nenhum produto encontrado...</p>
               )}
