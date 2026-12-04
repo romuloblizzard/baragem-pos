@@ -3,6 +3,7 @@ import { supabase } from '../services/supabase';
 import { api } from '../services/api';
 import { Link } from 'react-router-dom';
 import { ChevronLeft, Printer, CheckCircle, AlertTriangle, Info } from 'lucide-react';
+import { THERMAL_PRINT_CSS, buildCashierCloseHtml, buildCashierMovementHtml } from '../utils/thermalPrint';
 
 const fmtBRL = (val: number) => `R$ ${Number(val || 0).toFixed(2).replace('.', ',')}`;
 
@@ -339,6 +340,33 @@ export default function PrintQueue() {
 
           setTotalPrinted(prev => prev + 1);
           addLog(`✅ Aviso de cancelamento #${cancelItem.order_id} impresso!`, 'success');
+          setStatus('Monitorando novos pedidos...');
+          return;
+        }
+
+        // 3.5. Verifica se há RECIBOS DE CAIXA pendentes (Sangria, Reforço ou Fechamento de Caixa no Padrão Único 80mm)
+        const printJobs = await api.getPrintJobs();
+        if (printJobs && printJobs.length > 0) {
+          const job = printJobs[0];
+          // Remove da fila ANTES de imprimir para evitar loop infinito
+          await api.removePrintJob(job.id);
+          setIsPrinting(true);
+          const jobLabel = job.type === 'cashier_close'
+            ? `Fechamento de Caixa #${job.payload?.id || ''}`
+            : (job.payload?.type === 'sangria' ? 'Comprovante de Sangria' : 'Comprovante de Reforço');
+          setStatus(`Imprimindo ${jobLabel}...`);
+          addLog(`💵 ${jobLabel} (${fmtBRL(Number(job.payload?.amount ?? job.payload?.total_revenue ?? 0))})`, 'info');
+
+          await printItem({
+            type: job.type,
+            data: {
+              ...job.payload,
+              printSettings: { ...printSettingsRef.current }
+            }
+          });
+
+          setTotalPrinted(prev => prev + 1);
+          addLog(`✅ ${jobLabel} impresso com sucesso!`, 'success');
           setStatus('Monitorando novos pedidos...');
           return;
         }
@@ -718,7 +746,13 @@ export default function PrintQueue() {
         @media print {
           /* ATENÇÃO: Nunca use body > * { display: none } pois isso esconde a div #root do React */
           
-          @page { margin: 0; }
+          @page { size: 80mm auto; margin: 0; }
+          ${THERMAL_PRINT_CSS}
+          #print-section .baragem-cupom {
+            width: 100% !important;
+            padding: 0 !important;
+            margin: 0 !important;
+          }
           
           #print-section, #print-section * {
             color: #000 !important;
@@ -778,60 +812,70 @@ export default function PrintQueue() {
         }
       `}} />
 
-      {/* 1. TICKET DE CANCELAMENTO POR TROCA (Cozinha/Bar) */}
-      {activeItemToPrint?.type === 'cancel_ticket' && (
-        <div id="print-section" className="hidden print:block">
-          <div className="c-center c-header c-bold" style={{ border: '2px solid #000', padding: '6px', marginBottom: '8px' }}>
-            *** CANCELAR ITEM (TROCA) ***<br/>
-            NÃO PRODUZIR!
-          </div>
-
-          <div className="c-center">
-            <div style={{ fontSize: '11px', marginBottom: '2px' }}>PULSEIRA / COMANDA:</div>
-            <div className="c-pulseira">#{activeItemToPrint.data.pulseira || '0000'}</div>
-            {activeItemToPrint.data.customer_name && (
-              <div className="c-bold" style={{ marginTop: '4px' }}>
-                {activeItemToPrint.data.customer_name}
-              </div>
-            )}
-          </div>
-
-          <div className="c-section c-center" style={{ padding: '8px 4px' }}>
-            <div style={{ fontSize: '12px', textTransform: 'uppercase' }}>CANCELAR / NÃO FAZER:</div>
-            <div className="c-item" style={{ textDecoration: 'line-through', margin: '6px 0' }}>
-              {parseFloat(activeItemToPrint.data.old_quantity || 1)}x {activeItemToPrint.data.old_product_name}
-            </div>
-            <div style={{ fontSize: '12px', marginTop: '6px', borderTop: '1px dotted #000', paddingTop: '6px' }}>
-              TROCADO POR: <strong>{activeItemToPrint.data.new_product_name}</strong><br/>
-              <span style={{ fontSize: '10px' }}>(O novo pedido sai no próximo ticket)</span>
-            </div>
-          </div>
-
-          <div className="c-section" style={{ fontSize: '11px' }}>
-            Atendente original: <strong>{activeItemToPrint.data.original_attendant || '-'}</strong><br/>
-            Troca feita por: <strong>{activeItemToPrint.data.swapped_by || '-'}</strong>
-          </div>
-
-          <div className="c-section c-center">
-            {new Date(activeItemToPrint.data.created_at || Date.now()).toLocaleDateString('pt-BR')} -{' '}
-            {new Date(activeItemToPrint.data.created_at || Date.now()).toLocaleTimeString('pt-BR', {
-              hour: '2-digit', minute: '2-digit'
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* 2. TICKET DE PRODUÇÃO (Cozinha/Bar) */}
-      {activeItemToPrint?.type === 'ticket' && (() => {
-        const groupedMods = groupModifiers(activeItemToPrint.data.modifiers);
-        const estName = activeItemToPrint.data.printSettings?.establishmentName || 'BARAGEM';
+      {/* 1. TICKET DE CANCELAMENTO POR TROCA (Cozinha/Bar — Padrão Único 80mm) */}
+      {activeItemToPrint?.type === 'cancel_ticket' && (() => {
+        const estName = (activeItemToPrint.data.printSettings?.establishmentName || 'BARAGEM').toUpperCase();
         return (
           <div id="print-section" className="hidden print:block">
-            <div className="c-center c-header c-bold">
-              {estName}<br/>TICKET DE PRODUÇÃO
+            <div className="c-center c-header c-bold" style={{ fontSize: '18px', borderBottom: '1px dashed #000', paddingBottom: '5px', marginBottom: '6px' }}>
+              {estName}
+            </div>
+            <div className="c-center c-bold" style={{ border: '2px solid #000', padding: '5px', marginBottom: '6px', fontSize: '12px' }}>
+              *** CANCELAR ITEM (TROCA) ***<br/>
+              NÃO PRODUZIR!
+            </div>
+            <div className="c-center" style={{ fontSize: '11px', marginBottom: '6px' }}>
+              {new Date(activeItemToPrint.data.created_at || Date.now()).toLocaleString('pt-BR')}
             </div>
 
-            <div className="c-center">
+            <div className="c-section c-center">
+              <div style={{ fontSize: '11px', marginBottom: '2px' }}>PULSEIRA / COMANDA:</div>
+              <div className="c-pulseira">#{activeItemToPrint.data.pulseira || '0000'}</div>
+              {activeItemToPrint.data.customer_name && (
+                <div className="c-bold" style={{ marginTop: '4px' }}>
+                  {activeItemToPrint.data.customer_name}
+                </div>
+              )}
+            </div>
+
+            <div className="c-section c-center" style={{ padding: '8px 4px' }}>
+              <div style={{ fontSize: '12px', textTransform: 'uppercase' }}>CANCELAR / NÃO FAZER:</div>
+              <div className="c-item" style={{ textDecoration: 'line-through', margin: '6px 0' }}>
+                {parseFloat(activeItemToPrint.data.old_quantity || 1)}x {activeItemToPrint.data.old_product_name}
+              </div>
+              <div style={{ fontSize: '12px', marginTop: '6px', borderTop: '1px dotted #000', paddingTop: '6px' }}>
+                TROCADO POR: <strong>{activeItemToPrint.data.new_product_name}</strong><br/>
+                <span style={{ fontSize: '10px' }}>(O novo pedido sai no próximo ticket)</span>
+              </div>
+            </div>
+
+            <div className="c-section" style={{ fontSize: '11px' }}>
+              Atendente original: <strong>{activeItemToPrint.data.original_attendant || '-'}</strong><br/>
+              Troca feita por: <strong>{activeItemToPrint.data.swapped_by || '-'}</strong>
+            </div>
+
+            <div className="c-section c-center" style={{ fontSize: '10px' }}>
+              Cancelamento Cozinha / Bar · {estName}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 2. TICKET DE PRODUÇÃO (Cozinha/Bar — Padrão Único 80mm) */}
+      {activeItemToPrint?.type === 'ticket' && (() => {
+        const groupedMods = groupModifiers(activeItemToPrint.data.modifiers);
+        const estName = (activeItemToPrint.data.printSettings?.establishmentName || 'BARAGEM').toUpperCase();
+        return (
+          <div id="print-section" className="hidden print:block">
+            <div className="c-center c-header c-bold" style={{ fontSize: '18px', borderBottom: '1px dashed #000', paddingBottom: '5px', marginBottom: '6px' }}>
+              {estName}
+            </div>
+            <div className="c-center" style={{ fontSize: '11px', marginBottom: '6px' }}>
+              TICKET DE PRODUÇÃO<br/>
+              {new Date(activeItemToPrint.data.created_at || Date.now()).toLocaleString('pt-BR')}
+            </div>
+
+            <div className="c-section c-center">
               <div style={{ fontSize: '11px', marginBottom: '2px' }}>PULSEIRA / COMANDA:</div>
               <div className="c-pulseira">#{activeItemToPrint.data.orders?.pulseira || '0000'}</div>
               {activeItemToPrint.data.orders?.customer_name && (
@@ -839,12 +883,12 @@ export default function PrintQueue() {
                   {activeItemToPrint.data.orders.customer_name}
                 </div>
               )}
-              <div style={{ fontSize: '12px', marginTop: '4px', textTransform: 'uppercase', fontWeight: '900', borderTop: '1px dashed #000', paddingTop: '4px' }}>
+              <div style={{ fontSize: '12px', marginTop: '4px', textTransform: 'uppercase', fontWeight: '900' }}>
                 ATENDENTE: {activeItemToPrint.data.attendant_name || 'Desconhecido'}
               </div>
             </div>
 
-            <div className="c-item c-center">
+            <div className="c-section c-item c-center">
               {parseFloat(activeItemToPrint.data.quantity)}x {activeItemToPrint.data.products?.name}
               {activeItemToPrint.data.products?.parent && ` (${activeItemToPrint.data.products.parent.name})`}
               {groupedMods.length > 0 && (
@@ -868,11 +912,8 @@ export default function PrintQueue() {
               </div>
             )}
 
-            <div className="c-section c-center">
-              {new Date(activeItemToPrint.data.created_at || Date.now()).toLocaleDateString('pt-BR')} -{' '}
-              {new Date(activeItemToPrint.data.created_at || Date.now()).toLocaleTimeString('pt-BR', {
-                hour: '2-digit', minute: '2-digit'
-              })}
+            <div className="c-section c-center" style={{ fontSize: '10px' }}>
+              Produção Cozinha / Bar · {estName}
             </div>
           </div>
         );
@@ -889,6 +930,36 @@ export default function PrintQueue() {
       {activeItemToPrint?.type === 'conference' && (
         <div id="print-section" className="hidden print:block">
           {renderConferenceContent(activeItemToPrint.data)}
+        </div>
+      )}
+
+      {/* 5. COMPROVANTE DE SANGRIA / REFORÇO DE CAIXA (Padrão Único 80mm) */}
+      {activeItemToPrint?.type === 'cashier_movement' && (
+        <div id="print-section" className="hidden print:block">
+          <div
+            className="baragem-cupom"
+            dangerouslySetInnerHTML={{
+              __html: buildCashierMovementHtml(
+                activeItemToPrint.data,
+                activeItemToPrint.data?.printSettings?.establishmentName
+              )
+            }}
+          />
+        </div>
+      )}
+
+      {/* 6. RECIBO DE FECHAMENTO DE CAIXA (Padrão Único 80mm) */}
+      {activeItemToPrint?.type === 'cashier_close' && (
+        <div id="print-section" className="hidden print:block">
+          <div
+            className="baragem-cupom"
+            dangerouslySetInnerHTML={{
+              __html: buildCashierCloseHtml(
+                activeItemToPrint.data,
+                activeItemToPrint.data?.printSettings?.establishmentName
+              )
+            }}
+          />
         </div>
       )}
 

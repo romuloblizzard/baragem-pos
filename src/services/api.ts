@@ -1909,20 +1909,62 @@ export const api = {
     };
   },
 
-  // Settings (filtra fora metadados internos por comanda/sessão para nunca bater no limite de 1.000 linhas!)
+  // Settings (filtra fora metadados internos por comanda/sessão e filas de impressão para nunca bater no limite de 1.000 linhas!)
   getSettings: async () => {
     const { data, error } = await supabase
       .from('settings')
       .select('*')
       .not('key', 'like', 'order_%')
       .not('key', 'like', 'cashier_meta_%')
-      .not('key', 'like', 'print_cancel_%');
+      .not('key', 'like', 'print_cancel_%')
+      .not('key', 'like', 'print_job_%');
     if (error) throw error;
     const settingsObj = (data || []).reduce((acc: any, curr: any) => {
       acc[curr.key] = curr.value;
       return acc;
     }, {});
     return settingsObj;
+  },
+
+  // Fila atômica unificada de impressão térmica (Sangria/Reforço, Fechamento de Caixa, etc.)
+  enqueuePrintJob: async (type: 'cashier_movement' | 'cashier_close', payload: any) => {
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const job = {
+      id,
+      type,
+      payload,
+      created_at: new Date().toISOString()
+    };
+    await supabase
+      .from('settings')
+      .upsert({ key: `print_job_${id}`, value: JSON.stringify(job) }, { onConflict: 'key' });
+    return job;
+  },
+
+  getPrintJobs: async () => {
+    try {
+      const { data } = await supabase
+        .from('settings')
+        .select('key, value')
+        .like('key', 'print_job_%');
+      const jobs: any[] = [];
+      for (const row of data || []) {
+        try {
+          if (row.value) jobs.push(JSON.parse(row.value));
+        } catch {}
+      }
+      return jobs.sort((a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
+    } catch {
+      return [];
+    }
+  },
+
+  removePrintJob: async (jobId: string) => {
+    const { error } = await supabase
+      .from('settings')
+      .delete()
+      .eq('key', `print_job_${jobId}`);
+    if (error) throw error;
   },
   saveSettings: async (settings: any) => {
     const updates = Object.entries(settings).map(([key, value]) => ({ key, value }));
@@ -2145,7 +2187,7 @@ export const api = {
 
     const { data: currentSession } = await supabase
       .from('cashier_sessions')
-      .select('id')
+      .select('id, opened_at, initial_balance')
       .eq('status', 'open')
       .order('opened_at', { ascending: false })
       .limit(1)
@@ -2162,8 +2204,22 @@ export const api = {
       created_at: new Date().toISOString()
     };
 
-    const meta = await api._getCashierMeta(currentSession.id);
-    const movements = Array.isArray(meta.movements) ? [newEntry, ...meta.movements] : [newEntry];
+    const [meta, cashTxsRes] = await Promise.all([
+      api._getCashierMeta(currentSession.id),
+      supabase
+        .from('transactions')
+        .select('amount')
+        .eq('method', 'cash')
+        .gte('created_at', currentSession.opened_at)
+    ]);
+    const prevMovements: any[] = Array.isArray(meta.movements) ? meta.movements : [];
+    const prevSupplies = prevMovements.filter(m => m.type === 'suprimento').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+    const prevSangrias = prevMovements.filter(m => m.type === 'sangria').reduce((acc, m) => acc + Number(m.amount || 0), 0);
+    const cashSalesNow = (cashTxsRes.data || []).reduce((acc: number, t: any) => acc + Number(t.amount || 0), 0);
+    const expectedBefore = parseFloat((Number(currentSession.initial_balance || 0) + prevSupplies + cashSalesNow - prevSangrias).toFixed(2));
+    const expectedAfter = parseFloat((expectedBefore + (type === 'sangria' ? -val : val)).toFixed(2));
+
+    const movements = [newEntry, ...prevMovements];
     await api._saveCashierMeta(currentSession.id, { movements });
 
     // Tenta salvar também na tabela nativa cashier_movements se ela existir
@@ -2179,7 +2235,27 @@ export const api = {
       // fallback já persistido em settings
     }
 
-    return { success: true, movement: newEntry };
+    // Enfileira impressão automática padronizada 80mm na fila /print
+    try {
+      await api.enqueuePrintJob('cashier_movement', {
+        ...newEntry,
+        session_id: currentSession.id,
+        expected_before: expectedBefore,
+        expected_after: expectedAfter
+      });
+    } catch (printErr) {
+      console.error('Aviso ao enfileirar impressão de sangria/reforço:', printErr);
+    }
+
+    return {
+      success: true,
+      movement: {
+        ...newEntry,
+        session_id: currentSession.id,
+        expected_before: expectedBefore,
+        expected_after: expectedAfter
+      }
+    };
   },
 
   closeCashier: async (params: number | { countedCash: number; withdrawal: number; divergenceNote?: string }) => {
@@ -2327,20 +2403,29 @@ export const api = {
 
     await api._saveCashierMeta(currentSession.id, fullAuditMeta);
 
+    const finalSessionPayload = {
+      ...savedSession,
+      ...fullAuditMeta,
+      id: savedSession.id,
+      opened_at: savedSession.opened_at,
+      closed_at: savedSession.closed_at,
+      status: savedSession.status,
+      initial_balance: initialBalance,
+      total_cash_sales: parseFloat(totalCashSales.toFixed(2)),
+      amortization: parseFloat((finalTotalSangrias + closingWithdrawal).toFixed(2)),
+      final_balance: finalDrawerBalance
+    };
+
+    // Enfileira impressão automática padronizada 80mm do Fechamento de Caixa na fila /print
+    try {
+      await api.enqueuePrintJob('cashier_close', finalSessionPayload);
+    } catch (printErr) {
+      console.error('Aviso ao enfileirar impressão do fechamento de caixa:', printErr);
+    }
+
     return {
       success: true,
-      session: {
-        ...savedSession,
-        ...fullAuditMeta,
-        id: savedSession.id,
-        opened_at: savedSession.opened_at,
-        closed_at: savedSession.closed_at,
-        status: savedSession.status,
-        initial_balance: initialBalance,
-        total_cash_sales: parseFloat(totalCashSales.toFixed(2)),
-        amortization: parseFloat((finalTotalSangrias + closingWithdrawal).toFixed(2)),
-        final_balance: finalDrawerBalance
-      }
+      session: finalSessionPayload
     };
   },
 

@@ -11,6 +11,7 @@ import * as XLSX from 'xlsx';
 import { parseBrNumber } from '../utils/numberFormat';
 import { ItemDiscountModal } from '../components/ItemDiscountModal';
 import { printCashierReceipt } from '../components/CashierModals';
+import { printPurchaseSummaryReceipt } from '../utils/thermalPrint';
 
 const formatCategoryName = (name: string) => {
   if (!name) return '';
@@ -10367,7 +10368,7 @@ function Purchases() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() => printPurchaseSummaryReceipt(summaryModal.order)}
                   className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 border border-slate-700 transition-colors"
                 >
                   🖨️ Imprimir
