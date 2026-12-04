@@ -356,6 +356,52 @@ export function buildPurchaseSummaryHtml(order: any, establishmentName?: string)
   `;
 }
 
+export function buildCashierOpenHtml(session: any, establishmentName?: string): string {
+  const est = escapeHtml((establishmentName || 'BARAGEM').toUpperCase());
+  const dateOpen = formatDateTimeBR(session.opened_at);
+  const countedOpening = Number(session.initial_balance ?? session.counted_opening ?? 0);
+  const expectedOpening = session.expected_opening_balance !== undefined && session.expected_opening_balance !== null
+    ? Number(session.expected_opening_balance)
+    : null;
+  const openDiff = Number(session.opening_difference || 0);
+
+  return `
+    <div class="bc-brand">${est}</div>
+    <div class="bc-doc-title">ABERTURA DE CAIXA</div>
+    <div class="bc-date">${escapeHtml(dateOpen)}</div>
+
+    <div class="bc-sec">
+      <div><strong>Sessão:</strong> #${escapeHtml(session.id || '-')}</div>
+      <div><strong>Responsável:</strong> ${escapeHtml(session.opened_by || 'Responsável')}</div>
+    </div>
+
+    <div class="bc-sec">
+      ${expectedOpening !== null ? `
+        <div class="bc-row"><span>Esperado (Últ. Fecham.)</span><span class="r">${fmtBRL(expectedOpening)}</span></div>
+      ` : ''}
+      <div class="bc-row"><span>Contado na Abertura</span><span class="r">${fmtBRL(countedOpening)}</span></div>
+      ${expectedOpening !== null ? `
+        <div class="bc-dot">
+          <div class="bc-row">
+            <span>Diferença Abertura</span>
+            <span class="r">${Math.abs(openDiff) < 0.01 ? 'BATIDO (R$ 0,00)' : (openDiff < 0 ? `FALTA -${fmtBRL(Math.abs(openDiff))}` : `SOBRA +${fmtBRL(openDiff)}`)}</span>
+          </div>
+          ${session.opening_divergence_note ? `<div class="bc-sub">Obs.: ${escapeHtml(session.opening_divergence_note)}</div>` : ''}
+        </div>
+      ` : ''}
+      <div class="bc-total"><span>FUNDO INICIAL</span><span>${fmtBRL(countedOpening)}</span></div>
+    </div>
+
+    <div class="bc-sign">Assinatura do Responsável</div>
+    <div class="bc-footer">Abertura oficial · ${est}</div>
+  `;
+}
+
+export function printCashierOpenReceipt(session: any, establishmentName?: string) {
+  if (!session) return;
+  openThermalPrintWindow('Abertura de Caixa', buildCashierOpenHtml(session, establishmentName));
+}
+
 export function printCashierMovementReceipt(movement: any, establishmentName?: string) {
   if (!movement) return;
   const title = movement.type === 'sangria' ? 'Comprovante de Sangria' : 'Comprovante de Reforço';

@@ -3,7 +3,7 @@ import { supabase } from '../services/supabase';
 import { api } from '../services/api';
 import { Link } from 'react-router-dom';
 import { ChevronLeft, Printer, CheckCircle, AlertTriangle, Info } from 'lucide-react';
-import { THERMAL_PRINT_CSS, buildCashierCloseHtml, buildCashierMovementHtml } from '../utils/thermalPrint';
+import { THERMAL_PRINT_CSS, buildCashierCloseHtml, buildCashierMovementHtml, buildCashierOpenHtml } from '../utils/thermalPrint';
 
 const fmtBRL = (val: number) => `R$ ${Number(val || 0).toFixed(2).replace('.', ',')}`;
 
@@ -353,9 +353,11 @@ export default function PrintQueue() {
           setIsPrinting(true);
           const jobLabel = job.type === 'cashier_close'
             ? `Fechamento de Caixa #${job.payload?.id || ''}`
-            : (job.payload?.type === 'sangria' ? 'Comprovante de Sangria' : 'Comprovante de Reforço');
+            : job.type === 'cashier_open'
+              ? `Abertura de Caixa #${job.payload?.id || ''}`
+              : (job.payload?.type === 'sangria' ? 'Comprovante de Sangria' : 'Comprovante de Reforço');
           setStatus(`Imprimindo ${jobLabel}...`);
-          addLog(`💵 ${jobLabel} (${fmtBRL(Number(job.payload?.amount ?? job.payload?.total_revenue ?? 0))})`, 'info');
+          addLog(`💵 ${jobLabel} (${fmtBRL(Number(job.payload?.amount ?? job.payload?.initial_balance ?? job.payload?.total_revenue ?? 0))})`, 'info');
 
           await printItem({
             type: job.type,
@@ -933,7 +935,22 @@ export default function PrintQueue() {
         </div>
       )}
 
-      {/* 5. COMPROVANTE DE SANGRIA / REFORÇO DE CAIXA (Padrão Único 80mm) */}
+      {/* 5. COMPROVANTE DE ABERTURA DE CAIXA (Padrão Único 80mm) */}
+      {activeItemToPrint?.type === 'cashier_open' && (
+        <div id="print-section" className="hidden print:block">
+          <div
+            className="baragem-cupom"
+            dangerouslySetInnerHTML={{
+              __html: buildCashierOpenHtml(
+                activeItemToPrint.data,
+                activeItemToPrint.data?.printSettings?.establishmentName
+              )
+            }}
+          />
+        </div>
+      )}
+
+      {/* 6. COMPROVANTE DE SANGRIA / REFORÇO DE CAIXA (Padrão Único 80mm) */}
       {activeItemToPrint?.type === 'cashier_movement' && (
         <div id="print-section" className="hidden print:block">
           <div

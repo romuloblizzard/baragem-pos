@@ -1926,8 +1926,8 @@ export const api = {
     return settingsObj;
   },
 
-  // Fila atômica unificada de impressão térmica (Sangria/Reforço, Fechamento de Caixa, etc.)
-  enqueuePrintJob: async (type: 'cashier_movement' | 'cashier_close', payload: any) => {
+  // Fila atômica unificada de impressão térmica (Abertura de Caixa, Sangria/Reforço, Fechamento de Caixa)
+  enqueuePrintJob: async (type: 'cashier_open' | 'cashier_movement' | 'cashier_close', payload: any) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const job = {
       id,
@@ -2176,6 +2176,21 @@ export const api = {
       }).eq('id', data.id);
     } catch {
       // colunas opcionais — já salvo em settings
+    }
+
+    // Enfileira impressão automática padronizada 80mm da Abertura (Entrada) de Caixa na fila /print
+    try {
+      await api.enqueuePrintJob('cashier_open', {
+        id: data.id,
+        opened_at: data.opened_at || new Date().toISOString(),
+        initial_balance: countedOpening,
+        expected_opening_balance: expectedOpening,
+        opening_difference: openingDiff,
+        opening_divergence_note: divergenceNote?.trim() || null,
+        opened_by: openedBy
+      });
+    } catch (printErr) {
+      console.error('Aviso ao enfileirar impressão da abertura de caixa:', printErr);
     }
 
     return { success: true, id: data.id, opening_difference: openingDiff };
