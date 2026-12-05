@@ -9,7 +9,7 @@
  *   SUPABASE_SERVICE_KEY=eyJ...
  *   PRINTER_IP=192.168.0.144
  *   PRINTER_PORT=9100
- *   PAPER_COLS=32
+ *   PAPER_COLS=48 (bobina 80mm padrão ESC/POS)
  */
 
 const fs = require('fs');
@@ -38,7 +38,7 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY;
 const PRINTER_IP = process.env.PRINTER_IP || '192.168.0.144';
 const PRINTER_PORT = parseInt(process.env.PRINTER_PORT || '9100', 10);
-const COLS = Math.max(32, parseInt(process.env.PAPER_COLS || '32', 10));
+const COLS = Math.max(32, parseInt(process.env.PAPER_COLS || '48', 10));
 const HALF_COLS = Math.floor(COLS / 2);
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
@@ -153,6 +153,37 @@ function wrapText(str, width = COLS, prefix = '') {
   return lines.join('\n') + '\n';
 }
 
+function formatProductName(name, parentName) {
+  const base = clean(name || 'ITEM').trim();
+  const parent = clean(parentName || '').trim();
+  if (!parent) return base;
+  // Evita repetição tipo "SKOL BEATS AZUL 269ML (SKOL BEATS)" ou "AGUA MINERAL (AGUA)"
+  if (base.includes(parent)) return base;
+  return `${base} (${parent})`;
+}
+
+function itemRow(qty, prodName, attName, priceStr, width = COLS) {
+  const prefix = `${qty}X `;
+  const nameClean = clean(prodName || 'ITEM').trim();
+  const suffix = attName ? ` (${clean(attName).trim()})` : '';
+  const right = clean(priceStr);
+  const maxLeft = Math.max(8, width - right.length - 1);
+  let left = prefix + nameClean + suffix;
+
+  if (left.length > maxLeft) {
+    const availForName = maxLeft - prefix.length - suffix.length;
+    if (availForName >= 8) {
+      const cut = nameClean.slice(0, Math.max(1, availForName - 2)).trimEnd();
+      left = `${prefix}${cut}..${suffix}`;
+    } else {
+      left = left.slice(0, Math.max(4, maxLeft - 2)).trimEnd() + '..';
+    }
+  }
+
+  const spaces = Math.max(1, width - left.length - right.length);
+  return left + ' '.repeat(spaces) + right + '\n';
+}
+
 function buildHeader(docTitle, isoDate) {
   let out = INIT + CENTER;
   out += BOLD_ON + DOUBLE_SIZE + clean(cachedSettings.establishmentName) + '\n' + NORMAL_SIZE + BOLD_OFF;
@@ -166,7 +197,7 @@ function buildHeader(docTitle, isoDate) {
 function buildFooter(footerText, withSignature = false) {
   let out = '';
   if (withSignature) {
-    out += '\n\n' + CENTER + '_'.repeat(Math.min(28, COLS - 4)) + '\n';
+    out += '\n\n' + CENTER + '_'.repeat(Math.min(34, COLS - 8)) + '\n';
     out += 'ASSINATURA DO RESPONSAVEL\n';
   }
   out += LEFT + LINE_DASH + CENTER;
@@ -319,41 +350,35 @@ function buildOrderItemsSection(order, swaps, itemDiscounts, refunds) {
   // Estornos devolvidos ao estoque
   for (const rf of (refunds || [])) {
     const qty = parseFloat(rf.quantity || 1);
-    const pName = rf.product_name + (rf.parent_name ? ` (${rf.parent_name})` : '');
-    out += wrapText(`${qty}X ${pName}`);
-    out += row(`  [ESTORNADO - ${rf.refunded_by || 'EQUIPE'}]`, fmtMoney(0));
+    const pName = formatProductName(rf.product_name, rf.parent_name);
+    out += itemRow(qty, pName, 'ESTORNADO', fmtMoney(0));
   }
 
   // Trocas órfãs
   for (const sw of (swaps || []).filter(s => !itemIds.has(s.new_item_id))) {
-    out += wrapText(`${parseFloat(sw.old_quantity || 1)}X ${sw.old_product_name} (TROCA CANC.)`);
-    out += row(`  TROCA: ${sw.swapped_by || '-'}`, 'R$ 0,00');
+    out += itemRow(parseFloat(sw.old_quantity || 1), sw.old_product_name, 'TROCA CANC', 'R$ 0,00');
   }
 
   for (const item of items) {
     const matchedSwaps = (swaps || []).filter(s => s.new_item_id === item.id);
     for (const sw of matchedSwaps) {
-      out += wrapText(`${parseFloat(sw.old_quantity || 1)}X ${sw.old_product_name} (TROCA CANC.)`);
-      out += row(`  TROCA: ${sw.swapped_by || '-'}`, 'R$ 0,00');
+      out += itemRow(parseFloat(sw.old_quantity || 1), sw.old_product_name, 'TROCA CANC', 'R$ 0,00');
     }
 
     const qty = parseFloat(item.quantity || 1);
-    const prodName = (item.products?.name || 'ITEM')
-      + (item.products?.parent?.name ? ` (${item.products.parent.name})` : '');
+    const prodName = formatProductName(item.products?.name || 'ITEM', item.products?.parent?.name);
     const firstAtt = item.attendant_name ? String(item.attendant_name).trim().split(' ')[0] : '';
     const itemTotal = qty * Number(item.price_at_time || 0);
     const refunded = isRefundedItem(item);
     const disc = !refunded ? (itemDiscounts || []).find(d => d.item_id === item.id) : null;
 
     if (refunded) {
-      out += wrapText(`${qty}X ${prodName}`);
-      out += row(`  [ESTORNADO]`, fmtMoney(0));
+      out += itemRow(qty, prodName, 'ESTORNADO', fmtMoney(0));
     } else {
-      out += BOLD_ON + wrapText(`${qty}X ${prodName}${firstAtt ? ` (${firstAtt})` : ''}`) + BOLD_OFF;
+      out += BOLD_ON + itemRow(qty, prodName, firstAtt, fmtMoney(itemTotal)) + BOLD_OFF;
       if (disc) {
         out += row(`  DESC. GER. (${disc.authorized_by || 'GER'})`, '-' + fmtMoney(disc.discount_amount));
       }
-      out += row('', fmtMoney(itemTotal));
 
       const grouped = groupModifiers(item.modifiers);
       for (const m of grouped) {
@@ -541,7 +566,7 @@ function formatCashierClose(s) {
     for (const m of movs) {
       const tipo = m.type === 'sangria' ? 'SANG' : 'REFO';
       const sinal = m.type === 'sangria' ? '-' : '+';
-      out += row(`${tipo} ${clean(m.reason || '').slice(0, 12)}`, sinal + fmtMoney(m.amount));
+      out += row(`${tipo} ${clean(m.reason || '').slice(0, Math.max(12, COLS - 20))}`, sinal + fmtMoney(m.amount));
     }
   }
 
@@ -585,8 +610,7 @@ function formatProductionTicket(item) {
   const pulseira = item.orders?.pulseira || '0000';
   const customerName = item.orders?.customer_name || '';
   const attendant = item.attendant_name || item.orders?.attendant_name || 'DESCONHECIDO';
-  const prodName = (item.products?.name || 'PRODUTO')
-    + (item.products?.parent?.name ? ` (${item.products.parent.name})` : '');
+  const prodName = formatProductName(item.products?.name || 'PRODUTO', item.products?.parent?.name);
   const grouped = groupModifiers(item.modifiers);
 
   let out = buildHeader('TICKET DE PRODUCAO', item.created_at);
