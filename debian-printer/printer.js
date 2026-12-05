@@ -68,6 +68,10 @@ const LINE_EQ = '='.repeat(COLS) + '\n';
 const LINE_DOT = '.'.repeat(COLS) + '\n';
 
 let isPrinting = false;
+let printerOfflineUntil = 0;
+const MAX_PRINT_ATTEMPTS = 3;
+const PRINT_RETRY_DELAYS_MS = [1500, 3000];
+const OFFLINE_COOLDOWN_MS = 10000;
 let cachedSettings = {
   establishmentName: 'BARAGEM',
   receiptFooter: 'OBRIGADO PELA PREFERENCIA!',
@@ -217,27 +221,60 @@ async function getSettingJson(key, fallback = []) {
   }
 }
 
-async function printRaw(text) {
-  const buffer = Buffer.from(text, 'binary');
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function printRawOnce(buffer) {
   return new Promise((resolve, reject) => {
     const client = new net.Socket();
     let settled = false;
+    let bytesSent = false;
     const done = (err) => {
       if (settled) return;
       settled = true;
       client.destroy();
-      if (err) reject(err);
-      else resolve();
+      if (err) {
+        // Só é seguro tentar de novo / devolver para a fila se a falha ocorreu ANTES de enviar os bytes
+        err.safeToRetry = !bytesSent;
+        reject(err);
+      } else {
+        resolve();
+      }
     };
     client.setTimeout(8000);
     client.on('timeout', () => done(new Error(`Timeout conectando na impressora ${PRINTER_IP}:${PRINTER_PORT}`)));
     client.on('error', (err) => done(err));
     client.connect(PRINTER_PORT, PRINTER_IP, () => {
+      bytesSent = true;
       client.write(buffer, () => {
         setTimeout(() => done(null), 150);
       });
     });
   });
+}
+
+async function printRaw(text) {
+  const buffer = Buffer.from(text, 'binary');
+  let lastErr = null;
+  for (let attempt = 1; attempt <= MAX_PRINT_ATTEMPTS; attempt++) {
+    try {
+      await printRawOnce(buffer);
+      printerOfflineUntil = 0;
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!err.safeToRetry || attempt === MAX_PRINT_ATTEMPTS) {
+        throw err;
+      }
+      const waitMs = PRINT_RETRY_DELAYS_MS[attempt - 1] || 3000;
+      console.warn(
+        `⚠️ [RETRY ${attempt}/${MAX_PRINT_ATTEMPTS}] Impressora ${PRINTER_IP}:${PRINTER_PORT} não respondeu (${err.message}). Tentando novamente em ${(waitMs / 1000).toFixed(1)}s...`
+      );
+      await sleep(waitMs);
+    }
+  }
+  throw lastErr;
 }
 
 function computeOrderTotals(order, transactions) {
@@ -601,9 +638,17 @@ async function processNextJob() {
         getSettingJson(`order_refunds_${order.id}`, [])
       ]);
       const text = formatReceipt(order, order.transactions || [], swaps, discounts, refunds);
-      await printRaw(text);
-      console.log(`✅ [RECIBO] Comanda #${order.pulseira} (ID ${order.id}) impressa!`);
-      return true;
+      try {
+        await printRaw(text);
+        console.log(`✅ [RECIBO] Comanda #${order.pulseira} (ID ${order.id}) impressa!`);
+        return true;
+      } catch (err) {
+        if (err.safeToRetry) {
+          await supabase.from('orders').update({ receipt_printed: false }).eq('id', order.id);
+          console.warn(`↩️ [RECIBO] Comanda #${order.pulseira} devolvida para a fila (impressora offline).`);
+        }
+        throw err;
+      }
     }
   }
 
@@ -631,9 +676,17 @@ async function processNextJob() {
         getSettingJson(`order_refunds_${order.id}`, [])
       ]);
       const text = formatConference(order, order.transactions || [], swaps, discounts, refunds);
-      await printRaw(text);
-      console.log(`✅ [CONFERENCIA] Comanda #${order.pulseira} (ID ${order.id}) impressa!`);
-      return true;
+      try {
+        await printRaw(text);
+        console.log(`✅ [CONFERENCIA] Comanda #${order.pulseira} (ID ${order.id}) impressa!`);
+        return true;
+      } catch (err) {
+        if (err.safeToRetry) {
+          await supabase.from('orders').update({ conference_print_requested: true }).eq('id', order.id);
+          console.warn(`↩️ [CONFERENCIA] Comanda #${order.pulseira} devolvida para a fila (impressora offline).`);
+        }
+        throw err;
+      }
     }
   }
 
@@ -648,14 +701,24 @@ async function processNextJob() {
   if (cancelRows && cancelRows.length > 0) {
     const rowItem = cancelRows[0];
     await supabase.from('settings').delete().eq('key', rowItem.key);
+    let cancelObj = null;
     try {
-      const cancelObj = JSON.parse(rowItem.value);
-      await printRaw(formatCancelTicket(cancelObj));
-      console.log(`✅ [CANCELAMENTO TROCA] Pulseira #${cancelObj.pulseira} impressa!`);
+      cancelObj = JSON.parse(rowItem.value);
     } catch (e) {
       console.error('Erro ao parsear cancel_item:', e.message);
+      return true;
     }
-    return true;
+    try {
+      await printRaw(formatCancelTicket(cancelObj));
+      console.log(`✅ [CANCELAMENTO TROCA] Pulseira #${cancelObj.pulseira} impressa!`);
+      return true;
+    } catch (err) {
+      if (err.safeToRetry) {
+        await supabase.from('settings').upsert({ key: rowItem.key, value: rowItem.value }, { onConflict: 'key' });
+        console.warn(`↩️ [CANCELAMENTO TROCA] Pulseira #${cancelObj.pulseira} devolvida para a fila (impressora offline).`);
+      }
+      throw err;
+    }
   }
 
   const legacyCancels = await getSettingJson('print_cancel_queue', []);
@@ -663,9 +726,19 @@ async function processNextJob() {
     const first = legacyCancels[0];
     const rest = legacyCancels.slice(1);
     await supabase.from('settings').upsert({ key: 'print_cancel_queue', value: JSON.stringify(rest) }, { onConflict: 'key' });
-    await printRaw(formatCancelTicket(first));
-    console.log(`✅ [CANCELAMENTO TROCA LEGADO] Pulseira #${first.pulseira} impressa!`);
-    return true;
+    try {
+      await printRaw(formatCancelTicket(first));
+      console.log(`✅ [CANCELAMENTO TROCA LEGADO] Pulseira #${first.pulseira} impressa!`);
+      return true;
+    } catch (err) {
+      if (err.safeToRetry) {
+        const current = await getSettingJson('print_cancel_queue', []);
+        const restored = [first, ...(Array.isArray(current) ? current : [])];
+        await supabase.from('settings').upsert({ key: 'print_cancel_queue', value: JSON.stringify(restored) }, { onConflict: 'key' });
+        console.warn(`↩️ [CANCELAMENTO LEGADO] Pulseira #${first.pulseira} devolvida para a fila (impressora offline).`);
+      }
+      throw err;
+    }
   }
 
   // 4. RECIBOS DE CAIXA AUTOMÁTICOS (Abertura, Sangria/Reforço, Fechamento — print_job_*)
@@ -679,8 +752,14 @@ async function processNextJob() {
   if (jobRows && jobRows.length > 0) {
     const jobRow = jobRows[0];
     await supabase.from('settings').delete().eq('key', jobRow.key);
+    let job = null;
     try {
-      const job = JSON.parse(jobRow.value);
+      job = JSON.parse(jobRow.value);
+    } catch (e) {
+      console.error('Erro ao parsear print_job:', e.message);
+      return true;
+    }
+    try {
       if (job.type === 'cashier_open') {
         await printRaw(formatCashierOpen(job.payload || {}));
         console.log(`✅ [ABERTURA CAIXA] Sessão #${job.payload?.id || '-'} impressa!`);
@@ -691,10 +770,14 @@ async function processNextJob() {
         await printRaw(formatCashierClose(job.payload || {}));
         console.log(`✅ [FECHAMENTO CAIXA] Sessão #${job.payload?.id || '-'} impresso!`);
       }
-    } catch (e) {
-      console.error('Erro ao processar print_job:', e.message);
+      return true;
+    } catch (err) {
+      if (err.safeToRetry) {
+        await supabase.from('settings').upsert({ key: jobRow.key, value: jobRow.value }, { onConflict: 'key' });
+        console.warn(`↩️ [CAIXA ${job.type}] Devolvido para a fila (impressora offline).`);
+      }
+      throw err;
     }
-    return true;
   }
 
   // 5. TICKET DE PRODUÇÃO (COZINHA / BAR)
@@ -724,9 +807,17 @@ async function processNextJob() {
         console.log(`⏭️ [TICKET #${item.id}] Ignorado (estornado/cancelado).`);
         return true;
       }
-      await printRaw(formatProductionTicket(item));
-      console.log(`✅ [PRODUCAO] Ticket #${item.id} (${item.products?.name}) impresso!`);
-      return true;
+      try {
+        await printRaw(formatProductionTicket(item));
+        console.log(`✅ [PRODUCAO] Ticket #${item.id} (${item.products?.name}) impresso!`);
+        return true;
+      } catch (err) {
+        if (err.safeToRetry) {
+          await supabase.from('order_items').update({ printed: false }).eq('id', item.id);
+          console.warn(`↩️ [PRODUCAO] Ticket #${item.id} devolvido para a fila (impressora offline).`);
+        }
+        throw err;
+      }
     }
   }
 
@@ -735,6 +826,7 @@ async function processNextJob() {
 
 async function drainQueue() {
   if (isPrinting) return;
+  if (Date.now() < printerOfflineUntil) return;
   isPrinting = true;
   try {
     let safety = 0;
@@ -742,16 +834,21 @@ async function drainQueue() {
       const didWork = await processNextJob();
       if (!didWork) break;
       safety++;
-      await new Promise(r => setTimeout(r, 400));
+      await sleep(400);
     }
   } catch (err) {
-    console.error('❌ Erro na fila de impressão:', err.message || err);
+    if (err && err.safeToRetry) {
+      printerOfflineUntil = Date.now() + OFFLINE_COOLDOWN_MS;
+      console.error(`❌ Impressora offline (${err.message}). Nova tentativa em ${OFFLINE_COOLDOWN_MS / 1000}s...`);
+    } else {
+      console.error('❌ Erro na fila de impressão:', err.message || err);
+    }
   } finally {
     isPrinting = false;
   }
 }
 
-console.log(`🖨️ Baragem Printer (Padrão Único ESC/POS ${COLS} cols) iniciado → ${PRINTER_IP}:${PRINTER_PORT}`);
+console.log(`🖨️ Baragem Printer (Padrão Único ESC/POS ${COLS} cols | Proteção Wi-Fi 3x) iniciado → ${PRINTER_IP}:${PRINTER_PORT}`);
 
 // Catch-up inicial + Fallback de 3 segundos (garante impressão rápida mesmo se o WebSocket oscilar)
 drainQueue();
