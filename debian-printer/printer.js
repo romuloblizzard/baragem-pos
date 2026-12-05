@@ -361,7 +361,7 @@ function formatReceipt(order, txs, swaps, discounts, refunds) {
     }
   }
   out += LINE_DASH;
-  out += BOLD_ON + DOUBLE_SIZE + row('TOTAL PAGO:', fmtMoney(totals.finalPaidTotal), HALF_COLS) + NORMAL_SIZE + BOLD_OFF;
+  out += BOLD_ON + MEDIUM_SIZE + row('TOTAL PAGO:', fmtMoney(totals.finalPaidTotal)) + NORMAL_SIZE + BOLD_OFF;
   out += buildFooter(cachedSettings.receiptFooter, false);
   return out;
 }
@@ -421,7 +421,7 @@ function formatCashierOpen(session) {
     }
   }
   out += LINE_DASH;
-  out += BOLD_ON + DOUBLE_SIZE + row('FUNDO:', fmtMoney(counted), HALF_COLS) + NORMAL_SIZE + BOLD_OFF;
+  out += BOLD_ON + MEDIUM_SIZE + row('FUNDO INICIAL:', fmtMoney(counted)) + NORMAL_SIZE + BOLD_OFF;
   out += buildFooter(`ABERTURA OFICIAL - ${cachedSettings.establishmentName}`, true);
   return out;
 }
@@ -439,7 +439,7 @@ function formatCashierMovement(mov) {
   out += LINE_DASH;
   out += wrapText('MOTIVO: ' + (mov.reason || (isSangria ? 'RETIRADA / SANGRIA' : 'REFORCO DE TROCO')));
   out += LINE_DASH;
-  out += BOLD_ON + DOUBLE_SIZE + row(isSangria ? 'RETIRADO:' : 'REFORCO:', sinal + fmtMoney(mov.amount), HALF_COLS) + NORMAL_SIZE + BOLD_OFF;
+  out += BOLD_ON + MEDIUM_SIZE + row(isSangria ? 'VALOR RETIRADO:' : 'VALOR REFORCO:', sinal + fmtMoney(mov.amount)) + NORMAL_SIZE + BOLD_OFF;
   if (mov.expected_before !== undefined && mov.expected_after !== undefined) {
     out += LINE_DASH;
     out += row('SALDO ANTERIOR:', fmtMoney(mov.expected_before));
@@ -522,7 +522,7 @@ function formatCashierClose(s) {
   out += row('CARTAO CREDITO:', fmtMoney(credit));
   out += LINE_DOT + row('SUBTOTAL ELETRONICO:', fmtMoney(totalElec));
   out += LINE_DASH;
-  out += BOLD_ON + DOUBLE_SIZE + row('TOTAL:', fmtMoney(totalRev), HALF_COLS) + NORMAL_SIZE + BOLD_OFF;
+  out += BOLD_ON + MEDIUM_SIZE + row('TOTAL DO DIA:', fmtMoney(totalRev)) + NORMAL_SIZE + BOLD_OFF;
   out += buildFooter(`FECHAMENTO OFICIAL - ${cachedSettings.establishmentName}`, true);
   return out;
 }
@@ -753,9 +753,9 @@ async function drainQueue() {
 
 console.log(`🖨️ Baragem Printer (Padrão Único ESC/POS ${COLS} cols) iniciado → ${PRINTER_IP}:${PRINTER_PORT}`);
 
-// Catch-up inicial + Fallback de 5 segundos (garante impressão mesmo se o WebSocket oscilar)
+// Catch-up inicial + Fallback de 3 segundos (garante impressão rápida mesmo se o WebSocket oscilar)
 drainQueue();
-setInterval(drainQueue, 5000);
+setInterval(drainQueue, 3000);
 
 // Canal Realtime para impressão instantânea (orders + order_items + settings)
 let pendingTrigger = null;
