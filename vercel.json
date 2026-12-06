@@ -1,8 +1,12 @@
 {
-    "rewrites": [
-        {
-            "source": "/(.*)",
-            "destination": "/index.html"
-        }
-    ]
+  "framework": null,
+  "buildCommand": "mkdir -p .vercel-redirect && echo ok > .vercel-redirect/index.html",
+  "outputDirectory": ".vercel-redirect",
+  "redirects": [
+    {
+      "source": "/(.*)",
+      "destination": "https://baragem-pos.romuloblizzard.workers.dev/menu",
+      "permanent": false
+    }
+  ]
 }
