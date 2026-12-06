@@ -5,7 +5,7 @@ import {
   LayoutDashboard, ShoppingBag, Package, DollarSign,
   Plus, Search, Edit, Trash2, CheckCircle, XCircle, ClipboardList, List, Home, Settings as SettingsIcon, Printer, Users, ShoppingCart, X, LogOut,
   FileSpreadsheet, Download, Upload, TableProperties, Calculator, PlusCircle, RefreshCw, TrendingUp, Copy,
-  AlertTriangle, ArrowLeft, ShieldAlert, Eye
+  AlertTriangle, ArrowLeft, ShieldAlert, Eye, BookOpen
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { parseBrNumber } from '../utils/numberFormat';

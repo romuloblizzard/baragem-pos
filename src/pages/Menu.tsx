@@ -31,6 +31,9 @@ interface MenuPage {
   watermark: string;
   watermarkOpacity?: number;
   watermarkSaturation?: number;
+  fontFamily?: string;
+  fontSizeMultiplier?: number;
+  fontWeightBold?: boolean;
   groups: MenuGroup[];
 }
 

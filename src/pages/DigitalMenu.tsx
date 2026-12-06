@@ -8,6 +8,7 @@ interface Product {
   price: number;
   category_name: string | null;
   active: boolean;
+  type?: string;
   description?: string;
   image_url?: string;
 }
@@ -204,7 +205,8 @@ export default function DigitalMenu() {
                     <div className="grid gap-6">
                       {group.products?.map((p: any) => {
                         const liveProduct = products.find(prod => prod.id === p.id);
-                        if (!liveProduct || liveProduct.type === 'ingredient') return null;
+                        const catLower = (liveProduct?.category_name || '').toLowerCase();
+                        if (!liveProduct || liveProduct.type === 'ingredient' || catLower.includes('insumo') || catLower.includes('matéria')) return null;
 
                         return (
                           <div 

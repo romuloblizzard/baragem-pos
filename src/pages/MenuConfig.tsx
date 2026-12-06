@@ -77,12 +77,14 @@ export default function MenuConfigManager() {
           try {
              const parsed = JSON.parse(settings.digital_menu_config);
              // Clean any products that no longer exist or are now insumos
-             const activeIds = new Set(catalog.map(p => p.id));
+             const activeIds = new Set<number>(catalog.map((p: any) => Number(p.id)));
+             const safePages = Array.isArray(parsed?.pages) ? parsed.pages : [];
+             const normalized = { ...parsed, pages: safePages };
              
              // Count before
-             const countBefore = parsed.pages.reduce((s: number, pg: any) => s + pg.groups.reduce((s2: number, g: any) => s2 + g.products.length, 0), 0);
-             const cleaned = cleanConfig(parsed, activeIds);
-             const countAfter = cleaned.pages.reduce((s: number, pg: any) => s + pg.groups.reduce((s2: number, g: any) => s2 + g.products.length, 0), 0);
+             const countBefore = safePages.reduce((s: number, pg: any) => s + (pg?.groups || []).reduce((s2: number, g: any) => s2 + (g?.products || []).length, 0), 0);
+             const cleaned = cleanConfig(normalized, activeIds);
+             const countAfter = cleaned.pages.reduce((s: number, pg: any) => s + (pg?.groups || []).reduce((s2: number, g: any) => s2 + (g?.products || []).length, 0), 0);
              
              setConfig(cleaned);
 
@@ -124,11 +126,11 @@ export default function MenuConfigManager() {
   const cleanConfig = (cfg: MenuConfig, activeIds: Set<number>): MenuConfig => {
     return {
       ...cfg,
-      pages: cfg.pages.map(page => ({
+      pages: (cfg?.pages || []).map(page => ({
         ...page,
-        groups: page.groups.map(group => ({
+        groups: (page?.groups || []).map(group => ({
           ...group,
-          products: group.products.filter(p => activeIds.has(p.id))
+          products: (group?.products || []).filter(p => activeIds.has(Number(p.id)))
         }))
       }))
     };
@@ -139,12 +141,12 @@ export default function MenuConfigManager() {
     setSaving(true);
     try {
       // Before saving, clean any orphaned products that no longer exist
-      const activeIds = new Set(allProducts.map(p => p.id));
+      const activeIds = new Set<number>(allProducts.map((p: any) => Number(p.id)));
       const cleaned = cleanConfig(config, activeIds);
 
       // Count how many were removed
-      const countBefore = config.pages.reduce((s, pg) => s + pg.groups.reduce((s2, g) => s2 + g.products.length, 0), 0);
-      const countAfter = cleaned.pages.reduce((s, pg) => s + pg.groups.reduce((s2, g) => s2 + g.products.length, 0), 0);
+      const countBefore = (config.pages || []).reduce((s, pg) => s + (pg.groups || []).reduce((s2, g) => s2 + (g.products || []).length, 0), 0);
+      const countAfter = cleaned.pages.reduce((s, pg) => s + (pg.groups || []).reduce((s2, g) => s2 + (g.products || []).length, 0), 0);
       const removed = countBefore - countAfter;
 
       setConfig(cleaned);
@@ -507,10 +509,10 @@ export default function MenuConfigManager() {
                </div>
 
                <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-950">
-                  {['Sem Categoria', ...Array.from(new Set(allProducts.map(p => p.category_name || 'Sem Categoria'))).filter(c => c !== 'Sem Categoria').sort()].map(cat => {
+                  {['Sem Categoria', ...Array.from(new Set<string>(allProducts.map(p => String(p.category_name || 'Sem Categoria')))).filter(c => c !== 'Sem Categoria').sort()].map(cat => {
                      const q = searchQuery.trim().toLowerCase();
                      const catMatches = !q || cat.toLowerCase().includes(q);
-                     const prods = allProducts.filter(p => (p.category_name || 'Sem Categoria') === cat && (catMatches || p.name.toLowerCase().includes(q)));
+                     const prods = allProducts.filter(p => String(p.category_name || 'Sem Categoria') === cat && (catMatches || String(p.name || '').toLowerCase().includes(q)));
                      if (prods.length === 0) return null;
 
                      return (
@@ -521,19 +523,30 @@ export default function MenuConfigManager() {
                                  <button 
                                    key={p.id}
                                    onClick={() => {
-                                      // ADICIONAR AO GRUPO
+                                      // ADICIONAR AO GRUPO (atualização imutável segura no StrictMode)
                                       const { pageIndex, groupIndex } = targetGroupPath;
-                                      const newConfig = { ...config };
-                                      const targetGroup = newConfig.pages[pageIndex].groups[groupIndex];
-                                      
+                                      const targetGroup = config.pages[pageIndex]?.groups[groupIndex];
+                                      if (!targetGroup) return;
+
                                       // Verifica se já não foi adicionado
                                       if (targetGroup.products.find(x => x.id === p.id)) {
                                          alert('Este item já está nesse subgrupo!');
                                          return;
                                       }
 
-                                      targetGroup.products.push({ id: p.id, highlighted: false });
-                                      setConfig(newConfig);
+                                      const newPages = config.pages.map((pg, pi) =>
+                                        pi !== pageIndex
+                                          ? pg
+                                          : {
+                                              ...pg,
+                                              groups: pg.groups.map((gr, gi) =>
+                                                gi !== groupIndex
+                                                  ? gr
+                                                  : { ...gr, products: [...gr.products, { id: p.id, highlighted: false }] }
+                                              )
+                                            }
+                                      );
+                                      setConfig({ ...config, pages: newPages });
                                    }}
                                    className="text-left bg-slate-900 border border-slate-800 p-3 rounded-xl hover:border-blue-500 hover:bg-slate-800 transition-colors flex justify-between items-center group"
                                  >
